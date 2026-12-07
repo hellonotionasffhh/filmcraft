@@ -1897,7 +1897,12 @@ fn build() -> Vec<CommandSpec> {
                         Err(e) => errors.push(format!("{path}: {e}")),
                     },
                     Ok(b) => {
-                        if let Some(fmt) = crate::captions::detect(&path, &b) {
+                        if crate::interchange::is_premiere(&path){
+                            match crate::interchange::import_premiere(s,&path,&b,bin,false){
+                                Ok(r)=>{sequences.extend(r["sequences"].as_array().cloned().unwrap_or_default());reports.push(r);}
+                                Err(e)=>errors.push(e.to_string()),
+                            }
+                        } else if let Some(fmt) = crate::captions::detect(&path, &b) {
                             match crate::captions::import(s, &path, &b, fmt, None, None) {
                                 Ok(r) => reports.push(r),
                                 Err(e) => errors.push(format!("{path}: {e}")),
@@ -5573,6 +5578,10 @@ pub(crate) fn install_project(s: &mut Session, mut proj: filmcraft_project::Proj
 }
 
 fn open_project(s: &mut Session, path: &str) -> Result<Value> {
+    if crate::interchange::is_premiere(path){
+        let bytes=s.services.read_file(path).map_err(|e|EngineError::Other(format!("{path}: {e}")))?;
+        return crate::interchange::import_premiere(s,path,&bytes,None,true);
+    }
     let loaded = crate::project_import::read(&*s.services, path)?;
     let (from, migrated) = (loaded.schema_version, loaded.migrated());
     crate::masks::discard_jobs(s);

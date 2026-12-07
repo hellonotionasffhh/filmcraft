@@ -39,6 +39,8 @@ pub mod omf;
 #[cfg(test)]
 #[allow(dead_code, reason = "Legacy parser fixtures retained for their regression tests")]
 mod otio;
+/// Bounded native Premiere project reader (import only).
+pub mod premiere;
 
 mod common;
 mod comp;

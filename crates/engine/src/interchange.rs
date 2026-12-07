@@ -9,7 +9,7 @@ use crate::{EngineError, Result, Session};
 
 /// File extensions of the interchange documents `file.import` reads (lower case). The Media
 /// Browser lists the same set.
-pub const EXTENSIONS: [&str; 7] = ["edl", "xml", "fcpxml", "otio", "aaf", "omf", "omfi"];
+pub const EXTENSIONS: [&str; 8] = ["edl", "xml", "fcpxml", "otio", "aaf", "omf", "omfi", "prproj"];
 
 /// The interchange format of a file, if it is one (by content, with the extension as a hint).
 pub fn detect(path: &str, bytes: &[u8]) -> Option<Format> {
@@ -86,6 +86,35 @@ pub fn import(s: &mut Session, path: &str, bytes: &[u8], format: Format, bin: Op
         }
         _ => filmcraft_interchange::import_with(bytes, format, &opts).map_err(|e| EngineError::Other(format!("{path}: {e}")))?,
     };
+    finish_import(s,path,fragment,report,opts.name.unwrap_or_else(||format.name().to_string()),format.name(),format==Format::Edl,bin)
+}
+
+pub fn is_premiere(path:&str)->bool{
+    std::path::Path::new(path).extension().is_some_and(|e|e.eq_ignore_ascii_case("prproj"))
+}
+pub fn import_premiere(s:&mut Session,path:&str,bytes:&[u8],bin:Option<BinId>,open:bool)->Result<Value>{
+    let p=std::path::Path::new(path);
+    let document=std::path::absolute(p).unwrap_or_else(|_|p.to_path_buf());
+    let name=p.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||"Premiere import".into());
+    let opts=ImportOptions{base_dir:document.parent().map(|d|d.to_string_lossy().into_owned()),name:Some(name.clone()),..Default::default()};
+    let (fragment,_source,report)=filmcraft_interchange::premiere::import(bytes,&opts,None).map_err(|e|EngineError::Other(format!("{path}: {e}")))?;
+    if fragment.sequences.is_empty(){return Err(EngineError::Other("Premiere document contains no supported sequences".into()));}
+    // Validate before replacing the open document. Premiere itself is read-only: Save As uses .fcproj.
+    for item in fragment.project.items.values(){
+        if let ItemKind::Sequence(q)=&item.kind{q.settings.validate().map_err(EngineError::Other)?;}
+    }
+    if open{
+        crate::commands::install_project(s,filmcraft_project::Project::new(&name),None,false);
+    }
+    let result=finish_import(s,path,fragment,report,name,"Premiere Pro project",false,bin)?;
+    if open{
+        if let Some(seq)=s.state.active_sequence{s.events.push(crate::Event::OpenSequence(seq));}
+        s.toast("Imported Premiere project. Save as a new FilmCraft project; original unchanged.");
+        crate::relink::on_open(s);
+    }
+    Ok(result)
+}
+fn finish_import(s:&mut Session,path:&str,mut fragment:filmcraft_interchange::Imported,report:filmcraft_interchange::Report,name:String,format_name:&str,edl:bool,bin:Option<BinId>)->Result<Value>{
     for item in fragment.project.items.values() {
         if let ItemKind::Sequence(sequence) = &item.kind {
             sequence.settings.validate().map_err(|e| EngineError::Other(format!("{path}: invalid imported sequence settings: {e}")))?;
@@ -93,7 +122,6 @@ pub fn import(s: &mut Session, path: &str, bytes: &[u8], format: Format, bin: Op
     }
     crate::doc_path::absolutize(&mut fragment.project, Some(path), crate::doc_path::FindMedia::of(s));
     let before: std::collections::HashSet<ItemId> = s.project.items.keys().copied().collect();
-    let name = opts.name.clone().unwrap_or_else(|| format.name().to_string());
     let seqs = s.edit(&format!("Import {name}"), |proj, _| {
         let seqs = filmcraft_interchange::merge_into(proj, fragment, bin);
         // A document that sets only some Motion parameters leaves the others at their "auto"
@@ -135,7 +163,7 @@ pub fn import(s: &mut Session, path: &str, bytes: &[u8], format: Format, bin: Op
             Some(src) => {
                 let info = src.info().clone();
                 let identity = crate::relink::identity_of(&*s.services, &file).ok();
-                let rebase = (format == Format::Edl).then_some(info.start_timecode).flatten();
+                let rebase = edl.then_some(info.start_timecode).flatten();
                 s.edit("Link Media", |proj, _| {
                     if let Some(item) = proj.items.get_mut(&id)
                         && let ItemKind::Media(m) = &mut item.kind
@@ -165,7 +193,7 @@ pub fn import(s: &mut Session, path: &str, bytes: &[u8], format: Format, bin: Op
         }
     }
     Ok(json!({
-        "format": format.name(),
+        "format": format_name,
         "sequences": seqs.iter().map(|i| i.0).collect::<Vec<_>>(),
         "linkedMedia": linked,
         "offlineMedia": offline,
