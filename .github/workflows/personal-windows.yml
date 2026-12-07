@@ -68,6 +68,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Transcript command missing' }
           & $cli describe transcript.removePauses
           if ($LASTEXITCODE -ne 0) { throw 'Pause removal command missing' }
+      - name: Run regression tests before packaging
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+        run: |
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-edit -p filmcraft-render -p filmcraft-engine --features filmcraft-engine/whisper,filmcraft-engine/speech-download --lib
+          if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed; no release package' }
       - name: Upload native executables before MSI packaging
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

@@ -282,6 +282,19 @@ fn apply_props(e: &mut EffectInstance, props: &serde_json::Map<String, Value>, m
     Ok(counts)
 }
 
+/// Centre the pivot without changing where any pixel of the layer appears.
+fn bounds_center(spec:&graphic::LayerSpec)->Vec2{
+    let b=layer_local_bounds(spec);
+    Vec2::new((b[0]+b[2]) as f64*0.5,(b[1]+b[3]) as f64*0.5)
+}
+fn center_layer_anchor(e:&mut EffectInstance,mt:Tick,frame:(u32,u32)){
+    let Some(spec)=eval_layer(e,mt,frame) else{return;};
+    let center=bounds_center(&spec);
+    let position=filmcraft_render::graphic_clip::layer_matrix(&spec).apply(center);
+    if !(center.x.is_finite()&&center.y.is_finite()&&position.x.is_finite()&&position.y.is_finite()){return;}
+    if let Some(p)=param_entry(e,"anchor"){p.set_at(mt,ParamValue::Vec2(center));}
+    if let Some(p)=param_entry(e,"position"){p.set_at(mt,ParamValue::Vec2(position));}
+}
 /// Set properties `props` on a layer (keyframe-aware at time `tl`). Changing the text keeps
 /// per-character styles on their characters. `merge` folds consecutive calls with the same key
 /// into one undo step (a drag is one undoable change, like `effects.setParam`).
@@ -328,11 +341,25 @@ fn set_props_on(
     let props = props.clone();
     let mut counts = Vec::new();
     s.edit_sequence_as(label, merge, |q, _, _| {
+        let frame=(q.settings.width,q.settings.height);
         for (i, &(clip, eidx)) in targets.iter().enumerate() {
             let (_, it) = q.find_item_mut(clip).ok_or(filmcraft_edit::EditError::NoItem(clip))?;
             let mt = it.source_time_at(tl.clamp(it.start, it.end() - Tick(1)));
             let e = it.effects.get_mut(eidx).ok_or_else(|| bad("graphics.set", "no such layer"))?;
+            // Follow the default centred pivot when text geometry changes; preserve manually
+            // moved or animated anchors and explicit transform edits.
+            let keep_center=!keyframe
+                && props.keys().any(|k|matches!(param_id(k),"text"|"size"|"font"|"font_style"|"tracking"|"leading"|"box_width"|"box_height"|"align"|"kerning"|"baseline_shift"))
+                && !props.keys().any(|k|matches!(param_id(k),"anchor"|"position"))
+                && e.param("anchor").is_none_or(|p|p.keyframes.is_empty())
+                && e.param("position").is_none_or(|p|p.keyframes.is_empty())
+                && eval_layer(e,mt,frame).is_some_and(|sp|{
+                    if !matches!(sp.content,LayerContent::Text(_)){return false;}
+                    let c=bounds_center(&sp);
+                    (c.x-sp.transform.anchor.x).abs()<0.1&&(c.y-sp.transform.anchor.y).abs()<0.1
+                });
             let c = apply_props(e, &props, mt, keyframe)?;
+            if keep_center{center_layer_anchor(e,mt,frame);}
             if i == 0 {
                 counts = c;
             }
@@ -1062,6 +1089,7 @@ pub fn commands() -> Vec<CommandSpec> {
                         layer.params.insert(id.into(), Param::new(ParamValue::Text(v.into())));
                     }
                 }
+                center_layer_anchor(&mut layer,Tick::ZERO,(w,h));
                 let into = if p.get("newClip").and_then(Value::as_bool) == Some(true) { None } else { u64_p(p, "clip").map(ClipId) };
                 let into = into.filter(|c| s.active_sequence().is_some_and(|q| is_graphic(s, q, *c)));
                 let (clip, layer_i) = match into {
