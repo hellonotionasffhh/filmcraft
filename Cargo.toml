@@ -2,6 +2,8 @@
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
 default-members = ["crates/*", "apps/*", "xtask"]
+# The pinned Demucs checkout is bundled separately by personal Windows CI.
+exclude = ["demucs-native/rust"]
 
 [workspace.package]
 version = "0.21.1"

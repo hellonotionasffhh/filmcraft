@@ -127,6 +127,40 @@ jobs:
               throw "Unexpected hash for $name"
             }
           }
+          # Exercise the exact pinned model and bundled executable, not just --help.
+          $fixture = Join-Path $env:RUNNER_TEMP 'stem-smoke.wav'
+          $out = Join-Path $env:RUNNER_TEMP 'stem-smoke-out'
+          $frames = 44100
+          $bytes = [int]($frames * 4)
+          $writer = [IO.BinaryWriter]::new([IO.File]::Create($fixture))
+          try {
+            $writer.Write([Text.Encoding]::ASCII.GetBytes('RIFF'))
+            $writer.Write([int](36 + $bytes))
+            $writer.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt '))
+            $writer.Write([int]16)
+            $writer.Write([int16]1)
+            $writer.Write([int16]2)
+            $writer.Write([int]44100)
+            $writer.Write([int]176400)
+            $writer.Write([int16]4)
+            $writer.Write([int16]16)
+            $writer.Write([Text.Encoding]::ASCII.GetBytes('data'))
+            $writer.Write($bytes)
+            for ($frame = 0; $frame -lt $frames; $frame++) {
+              $sample = [int16](6000 * [Math]::Sin(2 * [Math]::PI * 440 * $frame / 44100))
+              $writer.Write($sample)
+              $writer.Write($sample)
+            }
+          } finally {
+            $writer.Dispose()
+          }
+          & "$bundle/demucs-onnx.exe" separate -m "$bundle/models/htdemucs.onnx" -d cpu -t 2 --two-stems vocals --out $out $fixture
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned stem model could not separate a WAV on Windows' }
+          $stems = @('vocals.wav', 'no_vocals.wav')
+          foreach ($stem in $stems) {
+            $file = Get-Item -LiteralPath (Join-Path "$out/stem-smoke" $stem)
+            if ($file.Length -lt $bytes) { throw "Empty or truncated audio stem: $stem" }
+          }
           "FILMCRAFT_STEM_BUNDLE=$bundle" >> $env:GITHUB_ENV
       - name: Assemble and verify the Windows x64 portable ZIP
         if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
