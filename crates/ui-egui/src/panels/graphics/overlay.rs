@@ -368,14 +368,11 @@ fn press(
 }
 
 /// The layers a move takes along: every selected layer when the pressed one is selected.
-fn move_group<'a>(views: &'a [LayerView], pressed: Option<&'a LayerView>, d: DragState, sel_clip: Option<ClipId>, sel_layers: &[usize]) -> Vec<&'a LayerView> {
-    match pressed {
-        Some(_) if Some(d.clip) == sel_clip && sel_layers.contains(&d.layer) => {
-            views.iter().filter(|x| x.clip == d.clip && sel_layers.contains(&x.layer)).collect()
-        }
-        Some(v) => vec![v],
-        None => Vec::new(),
-    }
+fn move_group<'a>(app: &FilmcraftApp, views: &'a [LayerView], pressed: Option<&'a LayerView>, d: DragState, sel_clip: Option<ClipId>, sel_layers: &[usize]) -> Vec<&'a LayerView> {
+    let Some(pressed) = pressed else { return Vec::new() };
+    let selected = if Some(d.clip) == sel_clip && sel_layers.contains(&d.layer) { sel_layers } else { std::slice::from_ref(&pressed.layer) };
+    let group = filmcraft_engine::graphics::expand_stacked_layers(&app.session, d.clip, selected);
+    views.iter().filter(|x| x.clip == d.clip && group.contains(&x.layer)).collect()
 }
 
 /// Draw the in-flight drag (a ghost box, the moved outline, snap lines) and, when the button
@@ -402,7 +399,7 @@ fn drag_step(
     if let Some(d) = drag {
         let cur = resp.interact_pointer_pos().or(hover).unwrap_or(d.start);
         let v = views.iter().find(|v| v.clip == d.clip && v.layer == d.layer);
-        let group = move_group(views, v, d, sel_clip, sel_layers);
+        let group = if matches!(d.kind, DragKind::Move) { move_group(app, views, v, d, sel_clip, sel_layers) } else { Vec::new() };
         let raw = cur - d.start;
         let delta = if ui.input(|i| i.modifiers.shift) && matches!(d.kind, DragKind::Move) {
             if raw.x.abs() >= raw.y.abs() { vec2(raw.x, 0.0) } else { vec2(0.0, raw.y) }
@@ -508,17 +505,8 @@ fn drag_step(
                         let lin = Affine { e: 0.0, f: 0.0, ..v.canvas_to_screen };
                         let off = snap_off.0;
                         let delta = lin.inverse().map(|i| i.apply(Vec2::new(off.x as f64, off.y as f64))).unwrap_or_default();
-                        if group.len() > 1 {
-                            // all the layers of one graphic share its canvas: one delta moves them all
-                            let layers: Vec<usize> = group.iter().map(|x| x.layer).collect();
-                            actions.push(("graphics.moveLayers".into(), json!({"clip": v.clip.0, "layers": layers, "delta": [delta.x, delta.y]})));
-                        } else {
-                            let p0 = v.spec.transform.position;
-                            actions.push((
-                                "graphics.set".into(),
-                                json!({"clip": v.clip.0, "layer": v.layer, "props": {"position": [p0.x + delta.x, p0.y + delta.y]}}),
-                            ));
-                        }
+                        let layers: Vec<usize> = group.iter().map(|x| x.layer).collect();
+                        actions.push(("graphics.moveLayers".into(), json!({"clip": v.clip.0, "layers": layers, "delta": [delta.x, delta.y]})));
                     }
                 }
                 DragKind::Handle(n) if moved => {

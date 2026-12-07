@@ -1046,6 +1046,11 @@ fn auto_layout_keeps_a_fixed_gap_when_text_wraps() {
     let reflow = bounds(&s);
     assert!(reflow[1][0] > first[1][0]);
     assert!((reflow[1][0] - reflow[0][2] - 30.0).abs() < 0.01);
+    s.execute("graphics.moveLayers", json!({"clip": clip, "layers": [1], "delta": [40, 20]})).unwrap();
+    let moved = bounds(&s);
+    assert!((moved[0][0] - reflow[0][0] - 40.0).abs() < 0.01);
+    assert!((moved[1][1] - reflow[1][1] - 20.0).abs() < 0.01);
+    s.undo().unwrap();
     s.execute("graphics.removeAutoStack", json!({"clip": clip, "layers": [1]})).unwrap();
     assert!((bounds(&s)[1][0] - original[1][0]).abs() < 0.01);
 }

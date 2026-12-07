@@ -551,6 +551,30 @@ fn layers_p(s: &Session, clip: ClipId, p: &Value) -> Result<Vec<usize>> {
     Ok(vec![l])
 }
 
+/// A canvas drag on any member moves the whole live stack as one object.
+pub fn expand_stacked_layers(s: &Session, clip: ClipId, selected: &[usize]) -> Vec<usize> {
+    use filmcraft_project::graphic_design::{MAX_LAYER_STACKS, MAX_STACK_CHILDREN};
+    let mut expanded: std::collections::BTreeSet<usize> = selected.iter().copied().collect();
+    let Some((_, it)) = s.active_sequence().and_then(|seq| seq.find_item(clip)) else {
+        return expanded.into_iter().collect();
+    };
+    let Some(meta) = it.graphic.as_ref().filter(|g| !g.stacks.is_empty()) else {
+        return expanded.into_iter().collect();
+    };
+    let uid_by_index: Vec<_> = layer_indices(&it.effects).into_iter().filter_map(|idx| it.effects.get(idx))
+        .map(filmcraft_project::gtemplate::layer_uid).collect();
+    let selected_uids: std::collections::HashSet<_> = selected.iter().filter_map(|i| uid_by_index.get(*i).copied())
+        .filter(|uid| *uid != 0).collect();
+    let mut move_uids = std::collections::HashSet::new();
+    for stack in meta.stacks.iter().take(MAX_LAYER_STACKS) {
+        if stack.children.iter().take(MAX_STACK_CHILDREN).any(|uid| selected_uids.contains(uid)) {
+            move_uids.extend(stack.children.iter().copied().take(MAX_STACK_CHILDREN).filter(|uid| *uid != 0));
+        }
+    }
+    expanded.extend(uid_by_index.iter().enumerate().filter_map(|(i, uid)| move_uids.contains(uid).then_some(i)));
+    expanded.into_iter().collect()
+}
+
 pub(crate) fn move_layers(s: &mut Session, clip: ClipId, moves: Vec<(usize, Vec2)>, label: &str) -> Result<()> {
     let tl = s.playhead();
     s.edit_sequence(label, |q, _, _| {
@@ -1394,9 +1418,7 @@ pub fn commands() -> Vec<CommandSpec> {
                 // undo step, each keeping its place relative to the others (pinned layers keep
                 // following their targets from the new place, as with Align)
                 let clip = target_clip(s, p).ok_or_else(|| bad("graphics.moveLayers", "no graphic clip"))?;
-                let mut layers = layers_p(s, clip, p)?;
-                layers.sort_unstable();
-                layers.dedup();
+                let layers = expand_stacked_layers(s, clip, &layers_p(s, clip, p)?);
                 let d =
                     vec2_p(p, "delta").filter(|d| d.x.is_finite() && d.y.is_finite()).ok_or_else(|| bad("graphics.moveLayers", "need `delta`: [dx, dy]"))?;
                 let (boxes, _) = layer_boxes(s, clip, &layers)?;

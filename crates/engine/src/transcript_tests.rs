@@ -211,3 +211,43 @@ fn smart_edit_without_transcript_refuses_instead_of_cutting() {
     assert!(s.execute("transcript.smartEdit", json!({"transcribe":false,"pauses":true})).is_err());
     assert_eq!(s.active_sequence().unwrap().duration(), before);
 }
+
+#[test]
+fn fast_auto_cut_reviews_silence_without_a_model_and_ripples_picture_and_sound() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("three-beats.wav");
+    let sr = 48_000;
+    let audio: Vec<_> = (0..sr * 3).map(|i| {
+        if (sr..sr * 2).contains(&i) { 0.0 } else { 0.25 * (i as f32 * 0.07).sin() }
+    }).collect();
+    std::fs::write(&path, filmcraft_media::wav::write_wav16(&audio, 1, sr as u32)).unwrap();
+
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name":"Fast Auto Cut QA","width":160,"height":90,"fps":24,"video":1,"audio":1})).unwrap();
+    let a = s.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+    let v = s.execute("file.newColorMatte", json!({"seconds":3})).unwrap()["item"].as_u64().unwrap();
+    s.execute("timeline.place", json!({"item": v, "track": "V1", "frame": 0})).unwrap();
+    s.execute("timeline.place", json!({"item": a, "track": "A1", "frame": 0})).unwrap();
+    s.state.selection.clear();
+    let before = s.project.clone();
+    s.execute("transcript.analyzeSilence", json!({"threshold": -40, "minSeconds": 0.5, "keepSeconds": 0.1})).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while s.silence_review.is_none() && std::time::Instant::now() < deadline {
+        crate::transcript::poll(&mut s);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let review = s.silence_review.as_ref().expect("review generated without a speech model");
+    assert_eq!(review.ranges.len(), 1);
+    let range = review.ranges[0];
+    assert!(range.start > Tick::from_seconds_f64(1.0) && range.end() < Tick::from_seconds_f64(2.0));
+    assert_eq!(s.project, before, "analyzing is non-destructive");
+
+    let applied = s.execute("transcript.applySilence", json!({"indices": [0]})).unwrap();
+    assert_eq!(applied["removed"], 1);
+    let q = s.active_sequence().unwrap();
+    let spans = |track: &filmcraft_project::Track| track.items.iter().map(|i| (i.start, i.duration)).collect::<Vec<_>>();
+    assert_eq!(spans(&q.video_tracks[0]), spans(&q.audio_tracks[0]), "picture stays aligned with dialogue");
+    assert!(q.duration() < Tick::from_seconds_f64(3.0));
+    s.undo().unwrap();
+    assert_eq!(s.project, before, "one undo restores the original cut and both tracks");
+}

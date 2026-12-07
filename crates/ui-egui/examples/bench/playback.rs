@@ -650,7 +650,7 @@ fn parse_args() -> Args {
             "--json" => a.json = it.next(),
             "--help" | "-h" => {
                 println!(
-                    "bench_playback [--scenario h264-1080,stack3,stack3-blend,stack3-fx,h264-2160,hevc-2160,vp9-2160,av1-2160,demo,after-preview,seek-storm] [--res full,half] [--cpu|--gpu] [--seconds 8] [--refresh 60] [--workers N] [--repeat N] [--json out.json]"
+                    "bench_playback [--scenario h264-1080,stack3,stack3-blend,stack3-fx,stack10-motion,h264-2160,hevc-2160,vp9-2160,av1-2160,demo,after-preview,seek-storm] [--res full,half] [--cpu|--gpu] [--seconds 8] [--refresh 60] [--workers N] [--repeat N] [--json out.json]"
                 );
                 std::process::exit(0);
             }
@@ -724,6 +724,50 @@ pub fn scenario_session(name: &str) -> Option<(Session, ItemId)> {
                     Ok(())
                 })
                 .ok()?;
+            }
+            seq
+        }
+        "stack10-motion" => {
+            let files = [fixture("a1080.mp4")?, fixture("b1080.mp4")?, fixture("c1080.mp4")?];
+            let mut layers = Vec::new();
+            for i in 0..10 {
+                let src = &files[i % files.len()];
+                // Use separate media files/readers, not ten placements of an already decoded clip.
+                let file = src.with_file_name(format!("stack10-motion-{i}.mp4"));
+                if !file.is_file() {
+                    let staged = file.with_extension(format!("{}.tmp", std::process::id()));
+                    std::fs::copy(src, &staged).ok()?;
+                    if std::fs::rename(&staged, &file).is_err() {
+                        let _ = std::fs::remove_file(&staged);
+                        if !file.is_file() {
+                            return None;
+                        }
+                    }
+                }
+                let item = import(&mut s, &file);
+                layers.push(if i == 0 {
+                    (item, 100.0, None, 0.0, 100.0)
+                } else {
+                    let x = 320.0 + 640.0 * ((i - 1) % 3) as f64;
+                    let y = 180.0 + 360.0 * ((i - 1) / 3) as f64;
+                    (item, 28.0, Some((x, y)), i as f64 - 5.0, 88.0)
+                });
+            }
+            let seq = build_sequence(&mut s, 1920, 1080, &layers, &[], 20.0);
+            for i in 0..3 {
+                let y = 130.0 + 340.0 * i as f64;
+                let r = s.execute("graphics.newText", json!({
+                    "text": format!("Animated title {}", i + 1), "size": 58,
+                    "position": [160.0, y], "seconds": 20, "frame": 0, "newClip": true
+                })).ok()?;
+                let id = r["clip"].as_u64()?;
+                let len = Tick::from_seconds_f64(12.0);
+                for (time, pos, opacity) in [(0, [160.0, y], 100.0), (len.0, [280.0, y + 70.0], 70.0)] {
+                    s.execute("graphics.set", json!({
+                        "clip": id, "time": time, "keyframe": true,
+                        "props": {"position": pos, "opacity": opacity, "rotation": if time == 0 { 0.0 } else { 10.0 }}
+                    })).ok()?;
+                }
             }
             seq
         }
