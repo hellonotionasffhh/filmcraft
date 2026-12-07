@@ -1929,7 +1929,7 @@ fn a_hidden_layer_has_no_box_and_cannot_be_clicked() {
     // (elsewhere on it, so that the two clicks are not a double click)
     d.ok("ui.click", json!({"x": r[0] + r[2] * 0.75, "y": inside.1}));
     d.frames(4);
-    assert_eq!(ids(&mut d).len(), 14);
+    assert_eq!(ids(&mut d), expected, "clicking the visible layer restores its handles");
 }
 
 /// A double-click on a text layer edits it with all its text selected, so typing replaces it; while
