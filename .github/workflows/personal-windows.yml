@@ -128,28 +128,34 @@ jobs:
             }
           }
           "FILMCRAFT_STEM_BUNDLE=$bundle" >> $env:GITHUB_ENV
-      - name: Upload native executables before MSI packaging
+      - name: Assemble and verify the Windows x64 portable ZIP
+        if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
+        shell: pwsh
+        env:
+          FILMCRAFT_VERSION: 0.21.1-personal
+        run: |
+          ./packaging/windows/package.ps1 -Arch x64 -SkipBuild -PortableOnly
+          $zip = @(Get-ChildItem dist/release/*-windows-x64-portable.zip -File)
+          if ($zip.Count -ne 1) { throw 'Expected one portable ZIP' }
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip[0].FullName)
+          try {
+            $required = @('filmcraft.exe', 'filmcraft-cli.exe', 'portable.txt',
+                          'Stem Engine/demucs-onnx.exe', 'Stem Engine/models/htdemucs.onnx',
+                          'Stem Engine/models/htdemucs.json')
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            foreach ($relative in $required) {
+              if (!($entries | Where-Object { $_.EndsWith("/$relative", [StringComparison]::Ordinal) })) {
+                throw "Missing from the portable ZIP: $relative"
+              }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          Get-FileHash $zip[0].FullName -Algorithm SHA256
+      - name: Upload the single portable ZIP
         if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: FilmCraft-Whisper-Windows-x64-executables
-          path: |
-            target/x86_64-pc-windows-msvc/release/filmcraft.exe
-            target/x86_64-pc-windows-msvc/release/filmcraft-cli.exe
-            NOTICE
-            LICENSE*
-          if-no-files-found: error
-      - uses: storytold/craft-common-actions/actions/install-wix@main
-        if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
-        with:
-          wix-version: '5.0.2'
-      - name: Create original Windows MSI and portable package
-        if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
-        shell: pwsh
-        run: ./packaging/windows/package.ps1 -Arch x64 -SkipBuild
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
-        with:
-          name: FilmCraft-Whisper-Windows-x64
-          path: dist/release/*
+          path: dist/release/*-windows-x64-portable.zip
+          archive: false
           if-no-files-found: error
