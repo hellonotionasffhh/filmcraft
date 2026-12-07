@@ -225,6 +225,22 @@ pub(crate) fn render_seq_tracks(project: &Project, seq: &Sequence, t: Tick, opts
     seq_canvas(project, seq, t, opts, sources, only).into_image()
 }
 
+/// Find a possible covering plain media layer before decoding lower tracks. The caller must
+/// confirm actual decoded opacity and full coverage; missing or alpha media cannot hide tracks.
+pub(crate) fn possible_cover(project:&Project,seq:&Sequence,t:Tick,opts:RenderOptions)->Option<usize>{
+    let size=(seq.settings.width,seq.settings.height);
+    let first=seq.video_tracks.iter().position(|tr|tr.enabled&&(tr.item_at(t).is_some_and(|i|i.enabled)||tr.transitions.iter().any(|x|x.range().contains(t))))?;
+    seq.video_tracks.iter().enumerate().rev().find_map(|(i,tr)|{
+        if i<=first||!tr.enabled||tr.transitions.iter().any(|x|x.range().contains(t)){return None;}
+        let it=tr.item_at(t).filter(|it|it.enabled)?;
+        if !matches!(project.item(it.item)?.kind,ItemKind::Media(_)|ItemKind::Subclip{..})
+            ||(opts.effects&&it.has_standard_effects())||it.has_opacity_masks(){return None;}
+        let mt=it.effect_time_at(t);
+        if opacity_blend(it,mt)!=(1.0,Blend::Normal)||source_size(project,it.item)!=Some(size){return None;}
+        let m=motion_matrix(seq,it,size,source_par(project,it.item),mt);
+        identity_placement(&m).then_some(i)
+    })
+}
 /// [`render_seq_tracks`] before its frame is converted to an image.
 fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, sources: &dyn SourceProvider, only: Option<usize>) -> Canvas {
     let (w, h) = output_size(seq, opts.scale);
@@ -233,7 +249,25 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
         return canvas;
     }
     let tc = format_time(t, seq.settings.frame_rate, seq.settings.drop_frame, TimeDisplay::Timecode, seq.settings.sample_rate as i64);
-    for (ti, track) in seq.video_tracks.iter().enumerate() {
+    let mut first=0;
+    // Decode the candidate first. Only skip the occluded tracks once its real pixels prove
+    // it is fully opaque. Never change a missing-media fallback, blend or transparent result.
+    if only.is_none() {
+        if let Some(index)=possible_cover(project,seq,t,opts) {
+            if let Some(it)=seq.video_tracks[index].item_at(t) {
+                match item_layer_ex(project,seq,it,t,opts,sources,LayerWant{tc:&tc,allow_region:true}) {
+                    Some(Layer::Full{image,opacity:1.0,blend:Blend::Normal,opaque:true}) if (image.w,image.h)==(w,h) => {
+                        canvas.set(image);first=index+1;
+                    }
+                    Some(Layer::Frame{frame,n,opacity:1.0,blend:Blend::Normal}) if frame.decimated_size(n)==(w,h) => {
+                        canvas.set_frame(frame,n);first=index+1;
+                    }
+                    _=>{}
+                }
+            }
+        }
+    }
+    for (ti, track) in seq.video_tracks.iter().enumerate().skip(first) {
         // A cancelled frame job (playback moved on) stops here; its result is discarded.
         if filmcraft_media::cancel::cancelled() {
             return canvas;

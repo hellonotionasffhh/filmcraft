@@ -66,6 +66,26 @@ fn composites_tracks_and_opacity() {
 }
 
 #[test]
+fn opaque_top_keeps_the_same_pixels_and_missing_top_does_not_hide_bottom() {
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    let (mut p,red,ocean,seq,map)=setup();
+    place(&mut p,seq,0,ocean,0,48);
+    let top=place(&mut p,seq,1,red,0,48);
+    let calls=AtomicUsize::new(0);
+    let src=|item|{if item==ocean{calls.fetch_add(1,Ordering::Relaxed);}map.source(item)};
+    let img=render_sequence(&p,seq,Tick::ZERO,RenderOptions::default(),&src);
+    assert!(img.get(160,90)[0]>0.99);
+    // When the actual top picture is unavailable, the lower picture is still rendered.
+    let missing=|item|if item==red{None}else{map.source(item)};
+    let img=render_sequence(&p,seq,Tick::ZERO,RenderOptions::default(),&missing);
+    assert!(img.get(160,90)[3]>0.99);
+    let (_,it)=p.sequence_mut(seq).unwrap().find_item_mut(top).unwrap();
+    it.effect_mut("opacity").unwrap().params.get_mut("opacity").unwrap().value=ParamValue::Float(50.0);
+    calls.store(0,Ordering::Relaxed);
+    let _=render_sequence(&p,seq,Tick::ZERO,RenderOptions::default(),&src);
+    assert!(calls.load(Ordering::Relaxed)>0);
+}
+#[test]
 fn half_resolution_matches_full_downsampled() {
     let (mut p, _red, ocean, seq, map) = setup();
     place(&mut p, seq, 0, ocean, 0, 48);

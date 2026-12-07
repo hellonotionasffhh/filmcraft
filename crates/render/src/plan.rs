@@ -398,12 +398,38 @@ fn push_adjustment(sc: Scene, item: &TrackItem, out: &mut PlanStack) {
     }
 }
 
+fn full_opaque_layer(l:&PlanLayer,w:usize,h:usize)->bool {
+    use filmcraft_frame::PixelData;
+    let m=&l.matrix;
+    l.opacity==1.0&&l.blend==Blend::Normal&&l.fx.is_none()
+        && matches!(l.frame.data,PixelData::Yuv8{alpha:None,..}|PixelData::Yuv16{alpha:None,..})
+        && m.b==0.0&&m.c==0.0&&m.e==0.0&&m.f==0.0
+        && m.a>0.0&&m.d>0.0
+        && (m.a*l.frame.width as f64-w as f64).abs()<1e-9
+        && (m.d*l.frame.height as f64-h as f64).abs()<1e-9
+}
 /// Push the layers of every video track of the scene's sequence at its time, bottom track first
 /// (the sequence must be [`layered_at`] that time).
 fn push_tracks(sc: Scene, layers: &mut PlanStack) {
     let Scene { project, seq, t, opts, .. } = sc;
     let (w, h) = output_size(seq, opts.scale);
-    for tr in &seq.video_tracks {
+    let mut first=0;
+    // Use the actual decoded planes to prove full opacity before skipping lower video decodes.
+    // The top layer can still fail or carry alpha; in that case retain the normal rendering path.
+    if let Some(index)=crate::possible_cover(project,seq,t,opts) {
+        if let Some(it)=seq.video_tracks[index].item_at(t) {
+            let mut trial=PlanStack::default();
+            push_item(sc,it,1.0,None,&mut trial);
+            if !trial.exhausted&&!trial.cpu_only && trial.steps.len()==1 {
+                if let Some(PlanStep::Layers(mut ls))=trial.steps.pop() {
+                    if ls.len()==1 && full_opaque_layer(&ls[0],w,h) {
+                        layers.push(ls.remove(0));first=index+1;
+                    }
+                }
+            }
+        }
+    }
+    for tr in seq.video_tracks.iter().skip(first) {
         if layers.exhausted {
             return;
         }
