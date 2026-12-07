@@ -93,6 +93,17 @@ jobs:
         run: |
           cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-edit -p filmcraft-render -p filmcraft-engine -p filmcraft-captions -p filmcraft-interchange -p filmcraft-speech --features filmcraft-engine/whisper,filmcraft-engine/speech-download --lib
           if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed; no release package' }
+      - name: Exercise editing controls in the Windows UI harness
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+          RUST_MIN_STACK: '16777216'
+        run: |
+          $buildArgs = @('--release','--locked','--target','x86_64-pc-windows-msvc','-p','filmcraft-ui-egui','--test','it')
+          foreach ($module in 'perf_ui::','graphics_handles_ui::','timeline_trim_ui::','timeline_escape_ui::','hot_number_ui::','scrub_stream_ui::') {
+            cargo test @buildArgs -- $module --test-threads=2
+            if ($LASTEXITCODE -ne 0) { throw "Windows UI tests failed in $module" }
+          }
       - name: Checkout pinned native Demucs sidecar
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -105,12 +116,35 @@ jobs:
         run: |
           $bundle = Join-Path $env:GITHUB_WORKSPACE 'stem-engine'
           $target = Join-Path $env:GITHUB_WORKSPACE 'demucs-target'
+          # Keep the pinned runtime cache available for copying the app-local DirectML redistributable.
+          $env:ORT_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'filmcraft-ort'
           cargo build --release --locked --manifest-path demucs-native/rust/Cargo.toml --target-dir $target
           if ($LASTEXITCODE -ne 0) { throw 'Native stem engine failed' }
           New-Item -ItemType Directory -Force -Path "$bundle/models" | Out-Null
           Copy-Item "$target/release/demucs-onnx.exe" $bundle
           Get-ChildItem "$target/release" -Filter '*.dll' -File | Copy-Item -Destination $bundle
           Copy-Item demucs-native/LICENSE "$bundle/LICENSE-demucs.txt"
+          # The linked ONNX Runtime archive imports DirectML even when inference selects CPU.
+          $ortDir = Join-Path $env:ORT_CACHE_DIR 'dfbin/x86_64-pc-windows-msvc/f7c654b3729cb9e5ad2a36a0c38e5b48e63bf4eed22968931aed33a0ad0b527d'
+          $dml = Join-Path $ortDir 'DirectML.dll'
+          $dmlDigest = '9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1'
+          if ((Get-FileHash -LiteralPath $dml -Algorithm SHA256).Hash -ine $dmlDigest) {
+            throw 'Unexpected DirectML redistributable version'
+          }
+          Copy-Item -LiteralPath $dml -Destination $bundle
+          Copy-Item 'packaging/windows/stem-notices/*.txt' -Destination $bundle
+          # Copy the licensed app-local runtime files, not the runner's system DLLs.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (!$vs) { throw 'Visual Studio redistributable location was not found' }
+          $versions = Get-ChildItem (Join-Path $vs 'VC/Redist/MSVC') -Directory | Where-Object { $_.Name -match '^[0-9]+\.[0-9]+\.[0-9]+$' } | Sort-Object { [version]$_.Name } -Descending
+          $crt = @($versions | ForEach-Object {
+            Get-ChildItem (Join-Path $_.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue
+          }) | Select-Object -First 1
+          if (!$crt) { throw 'Visual C++ x64 CRT redistributable was not found' }
+          foreach ($dll in 'msvcp140.dll','msvcp140_1.dll','vcruntime140.dll','vcruntime140_1.dll') {
+            Copy-Item -LiteralPath (Join-Path $crt.FullName $dll) -Destination $bundle
+          }
           & "$bundle/demucs-onnx.exe" devices
           if ($LASTEXITCODE -ne 0) { throw 'Stem engine startup failed' }
           $revision = '9128f6ee0f1b8e333b5b8d12613aefb3bebc249a'
@@ -175,7 +209,10 @@ jobs:
           try {
             $required = @('filmcraft.exe', 'filmcraft-cli.exe', 'portable.txt',
                           'Stem Engine/demucs-onnx.exe', 'Stem Engine/models/htdemucs.onnx',
-                          'Stem Engine/models/htdemucs.json')
+                          'Stem Engine/models/htdemucs.json', 'Stem Engine/DirectML.dll',
+                          'Stem Engine/msvcp140.dll', 'Stem Engine/msvcp140_1.dll',
+                          'Stem Engine/vcruntime140.dll', 'Stem Engine/vcruntime140_1.dll',
+                          'Stem Engine/LICENSE-DirectML.txt', 'Stem Engine/ThirdPartyNotices-DirectML.txt')
             $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
             foreach ($relative in $required) {
               if (!($entries | Where-Object { $_.EndsWith("/$relative", [StringComparison]::Ordinal) })) {
