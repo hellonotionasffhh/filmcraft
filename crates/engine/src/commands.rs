@@ -3623,7 +3623,9 @@ fn build() -> Vec<CommandSpec> {
             s,
             &json!({"side": "next", "ripple": false})
         )),
-        cmd!("timeline.splitCut","J / L Cut",["Sequence"],None,r#"{"kind":"J|L","frames":n?}"#,has_seq,|s,p|{
+        cmd!("timeline.jCut","J Cut",["Sequence"],None,r#"{"frames":n?}"#,has_seq,|s,p|s.execute("timeline.splitCut",json!({"kind":"J","frames":u64_p(p,"frames").unwrap_or(6)}))),
+        cmd!("timeline.lCut","L Cut",["Sequence"],None,r#"{"frames":n?}"#,has_seq,|s,p|s.execute("timeline.splitCut",json!({"kind":"L","frames":u64_p(p,"frames").unwrap_or(6)}))),
+        cmd!("timeline.splitCut","J / L Cut",[],None,r#"{"kind":"J|L","frames":n?}"#,has_seq,|s,p|{
             let cmd="timeline.splitCut";
             let kind=str_p(p,"kind").unwrap_or("J");
             if !matches!(kind,"J"|"L"){return Err(bad(cmd,"Choose J or L"));}
@@ -5580,7 +5582,7 @@ pub(crate) fn install_project(s: &mut Session, mut proj: filmcraft_project::Proj
 
 fn open_project(s: &mut Session, path: &str) -> Result<Value> {
     if crate::interchange::is_premiere(path){
-        let bytes=s.services.read_file(path).map_err(|e|EngineError::Other(format!("{path}: {e}")))?;
+        let bytes=s.services.read_file_bounded(path,64*1024*1024).map_err(|e|EngineError::Other(format!("{path}: {e}")))?;
         return crate::interchange::import_premiere(s,path,&bytes,None,true);
     }
     let loaded = crate::project_import::read(&*s.services, path)?;

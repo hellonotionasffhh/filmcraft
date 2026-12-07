@@ -724,6 +724,30 @@ pub fn commands() -> Vec<CommandSpec> {
             })?;
             Ok(json!({"caption": id.0}))
         }),
+        spec("captions.place", "Position Selected Captions", &[], None, r#"{"captions":[id]?,"x":f32,"y":f32,"reset":bool?}"#,has_captions,|s,p|{
+            let ids=caption_ids(s,p);
+            if ids.is_empty(){return Err(bad("captions.place","Select captions first"));}
+            let reset=bool_p(p,"reset").unwrap_or(false);
+            let x=f64_p(p,"x").filter(|v|v.is_finite()).unwrap_or(0.5).clamp(0.0,1.0);
+            let y=f64_p(p,"y").filter(|v|v.is_finite()).unwrap_or(0.8).clamp(0.0,1.0);
+            let n=s.edit_sequence("Position Captions",|q,_,_|{
+                let mut n=0;
+                for tr in &mut q.caption_tracks{
+                    if tr.locked{continue;}
+                    for cap in &mut tr.captions{
+                        if !ids.contains(&cap.id){continue;}
+                        let mut settings=cap.settings.split_whitespace().filter(|v|!v.starts_with("line:")&&!v.starts_with("position:")).collect::<Vec<_>>().join(" ");
+                        if !reset{
+                            if !settings.is_empty(){settings.push(' ');}
+                            settings.push_str(&format!("line:{:.4}% position:{:.4}%,center",y*100.0,x*100.0));
+                        }
+                        cap.settings=settings;n+=1;
+                    }
+                }
+                Ok(n)
+            })?;
+            Ok(json!({"captions":n}))
+        }),
         spec("captions.setText", "Edit Caption Text", &[], None, r#"{"caption":id?,"text":str?,"speaker":str|null?}"#, has_captions, |s, p| {
             let id = one_caption(s, p, "captions.setText")?;
             let text = str_p(p, "text").map(str::to_string);

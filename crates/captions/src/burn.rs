@@ -148,7 +148,7 @@ pub fn render_caption(c: &Caption, style: &CaptionStyle, w: usize, h: usize) -> 
     .round();
     let side = w as f32 * 0.05;
     let widths: Vec<f32> = lines.iter().map(|l| filmcraft_text::measure(l, &ts)).collect();
-    let xs: Vec<f32> = widths
+    let mut xs: Vec<f32> = widths
         .iter()
         .map(|&lw| match align {
             CaptionAlign::Left => side + pad_x,
@@ -156,6 +156,13 @@ pub fn render_caption(c: &Caption, style: &CaptionStyle, w: usize, h: usize) -> 
             CaptionAlign::Center => (w as f32 - lw) / 2.0,
         })
         .collect();
+    // WebVTT horizontal position, with the explicit centre anchor used by the editor.
+    if let Some(x)=c.settings.split_whitespace().find_map(|kv|kv.strip_prefix("position:").and_then(|v|v.split_once(',')).filter(|(_,a)|*a=="center").and_then(|(v,_)|v.strip_suffix('%')).and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()){
+        let left=xs.iter().copied().fold(f32::MAX,f32::min);
+        let right=xs.iter().zip(&widths).map(|(x,w)|x+w).fold(f32::MIN,f32::max);
+        let shift=x.clamp(0.0,100.0)*0.01*w as f32-(left+right)*0.5;
+        for x in &mut xs{*x+=shift;}
+    }
     let outline = (style.outline * scale).clamp(0.0, MAX_OUTLINE_RADIUS);
     let grow = outline.ceil() + 1.0;
     let bx0 = xs.iter().zip(&widths).map(|(x, _)| x - pad_x - grow).fold(f32::MAX, f32::min).floor();

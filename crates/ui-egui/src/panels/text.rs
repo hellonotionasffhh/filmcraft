@@ -516,6 +516,10 @@ pub fn caption_properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect)
     if resp.lost_focus() && buf != c.text {
         actions.push(("captions.setText".into(), json!({"caption": c.id.0, "text": buf})));
     }
+    bui.horizontal(|ui|{
+        ui.label("Drag selected captions in Program monitor");
+        if ui.small_button("Reset position").clicked(){actions.push(("captions.place".into(),json!({"reset":true})));}
+    });
     bui.add_space(8.0);
     for (edge, label, val) in [("in", tl!("In"), c.start), ("out", tl!("Out"), c.end())] {
         bui.horizontal(|ui| {
@@ -1003,6 +1007,40 @@ pub fn review_windows(app:&mut FilmcraftApp,ctx:&egui::Context) {
         }
     }
 }
+/// Drag the currently visible selected caption; all selected cues get the same placement.
+pub fn caption_transform_overlay(app:&mut FilmcraftApp,ui:&egui::Ui,pic:Rect){
+    if app.ui.tool!=crate::state::Tool::Selection||!pic.is_positive(){return;}
+    let Some(seq)=app.session.active_sequence()else{return;};
+    let ph=app.session.playhead();
+    let Some((track,c))=app.session.state.caption_selection.iter().filter_map(|id|seq.find_caption(*id)).find(|(_,c)|c.start<=ph&&ph<c.end())else{return;};
+    let Some(tr)=seq.caption_track(track).filter(|t|!t.locked&&t.enabled)else{return;};
+    let cid=c.id.0;
+    let rev=app.session.revision;
+    let w=seq.settings.width.max(1);let h=seq.settings.height.max(1);
+    let scale=(640.0/w.max(h) as f32).min(1.0);
+    let rw=(w as f32*scale).round().max(1.0) as usize;
+    let rh=(h as f32*scale).round().max(1.0) as usize;
+    let id=egui::Id::unique(("caption-transform",cid));
+    let cache=id.with("bounds");
+    let stamp=(rev,rw,rh);
+    let mut bounds=ui.data(|d|d.get_temp::<((u64,usize,usize),[f32;4])>(cache)).filter(|v|v.0==stamp).map(|v|v.1);
+    if bounds.is_none(){
+        bounds=filmcraft_captions::burn::render_caption(c,&tr.style,rw,rh).map(|o|[o.x as f32/rw as f32,o.y as f32/rh as f32,o.w as f32/rw as f32,o.h as f32/rh as f32]);
+        if let Some(b)=bounds{ui.data_mut(|d|d.insert_temp(cache,(stamp,b)));}
+    }
+    let Some(b)=bounds else{return;};
+    let box_rect=Rect::from_min_size(pic.min+vec2(b[0]*pic.width(),b[1]*pic.height()),vec2(b[2]*pic.width(),b[3]*pic.height()));
+    let r=ui.interact(box_rect.expand(5.0),id,Sense::drag()).on_hover_cursor(egui::CursorIcon::Move);
+    let delta=r.drag_delta();
+    let ghost=box_rect.translate(delta);
+    ui.painter().rect_stroke(ghost,2.0,Stroke::new(1.5,app.tokens.accent),StrokeKind::Outside);
+    if r.drag_stopped()&&!crate::framework::escape_pressed(ui.ctx()){
+        let x=((ghost.center().x-pic.min.x)/pic.width()).clamp(0.0,1.0);
+        let y=((ghost.min.y-pic.min.y)/pic.height()).clamp(0.0,1.0);
+        if let Err(e)=app.session.execute("captions.place",json!({"x":x,"y":y})){app.ui.status=e.to_string();}
+    }
+}
+
 pub fn caption_review_overlay(app:&FilmcraftApp,ui:&egui::Ui,pic:Rect) {
     let id=egui::Id::unique("personal-caption-open");
     if !ui.data(|d|d.get_temp::<bool>(id)).unwrap_or(false) {return}

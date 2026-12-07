@@ -710,6 +710,29 @@ fn align_layers(s: &mut Session, p: &Value, how: &str, mode: AlignTo) -> Result<
     Ok(json!({"clip": clip.0, "layers": layers}))
 }
 
+/// Arrange selected layers into a fixed-gap horizontal or vertical stack, without rasterizing.
+fn stack_layers(s:&mut Session,p:&Value,vertical:bool)->Result<Value>{
+    let clip=target_clip(s,p).ok_or_else(||bad("graphics.stack","Select a graphic"))?;
+    let layers=layers_p(s,clip,p)?;
+    let (mut boxes,_)=layer_boxes(s,clip,&layers)?;
+    if boxes.len()<2{return Err(bad("graphics.stack","Select at least two layers"));}
+    let gap=p.get("gap").and_then(Value::as_f64).filter(|v|v.is_finite()).unwrap_or(24.0).clamp(0.0,10000.0);
+    let (a,b,c,d)=if vertical{(1,3,0,2)}else{(0,2,1,3)};
+    boxes.sort_by(|x,y|x.2[a].total_cmp(&y.2[a]));
+    let union=union_box(&boxes);
+    let mut cursor=union[a];
+    let center=(union[c]+union[d])*0.5;
+    let mut moves=Vec::with_capacity(boxes.len());
+    for (ei,pos,rect) in boxes{
+        let along=cursor-rect[a];
+        let across=center-(rect[c]+rect[d])*0.5;
+        moves.push((ei,if vertical{Vec2::new(pos.x+across,pos.y+along)}else{Vec2::new(pos.x+along,pos.y+across)}));
+        cursor+=rect[b]-rect[a]+gap;
+    }
+    move_layers(s,clip,moves,"Stack Graphic Layers")?;
+    Ok(json!({"clip":clip.0,"layers":layers,"gap":gap}))
+}
+
 /// Graphics ▸ Distribute: equal centre spacing, or (`space`) equal gaps between the layers.
 fn distribute_layers(s: &mut Session, p: &Value, vertical: bool, space: bool) -> Result<Value> {
     let clip = target_clip(s, p).ok_or_else(|| bad("graphics.distribute", "no graphic clip"))?;
@@ -982,6 +1005,8 @@ fn menu_commands() -> Vec<CommandSpec> {
         align_cmd!("graphics.alignSelection.top", "Top", S, "top", AlignTo::Selection, has_two_layers),
         align_cmd!("graphics.alignSelection.vcenter", "Center Vertically", S, "vcenter", AlignTo::Selection, has_two_layers),
         align_cmd!("graphics.alignSelection.bottom", "Bottom", S, "bottom", AlignTo::Selection, has_two_layers),
+        spec("graphics.stackVertically", "Stack Vertically", D, None, r#"{"clip":id?,"layers":[n]?,"gap":f?}"#, has_two_layers, |s,p|stack_layers(s,p,true)),
+        spec("graphics.stackHorizontally", "Stack Horizontally", D, None, r#"{"clip":id?,"layers":[n]?,"gap":f?}"#, has_two_layers, |s,p|stack_layers(s,p,false)),
         spec("graphics.distributeVertically", "Distribute Vertically", D, None, ALIGN_PARAMS, has_three_layers, |s, p| distribute_layers(s, p, true, false)),
         spec("graphics.distributeSpaceVertically", "Distribute Space Vertically", D, None, ALIGN_PARAMS, has_three_layers, |s, p| {
             distribute_layers(s, p, true, true)

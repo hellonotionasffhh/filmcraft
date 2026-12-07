@@ -415,6 +415,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, which: Which)
             crate::panels::masks::monitor_overlay(app, ui, pic, frame_size);
             crate::panels::motion_path::monitor_overlay(app, ui, pic, frame_size);
             crate::panels::transform_handles::monitor_overlay(app, ui, pic, frame_size);
+            if !compare { crate::panels::text::caption_transform_overlay(app,ui,pic); }
         }
     }
     if show_picture {

@@ -17,12 +17,12 @@ concurrency:
   cancel-in-progress: true
 jobs:
   hold:
-    if: ${{ github.event_name == 'push' && !contains(github.event.head_commit.message, '[release build]') }}
+    if: ${{ github.event_name == 'push' && !contains(github.event.head_commit.message, '[release build]') && !contains(github.event.head_commit.message, '[validate build]') }}
     runs-on: windows-latest
     steps:
       - run: echo 'Release held during consolidated development'
   windows:
-    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') || contains(github.event.head_commit.message, '[validate build]') }}
     runs-on: windows-latest
     timeout-minutes: 180
     env:
@@ -73,7 +73,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
         run: |
-          cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-edit -p filmcraft-render -p filmcraft-engine --features filmcraft-engine/whisper,filmcraft-engine/speech-download --lib
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-edit -p filmcraft-render -p filmcraft-engine -p filmcraft-captions -p filmcraft-interchange --features filmcraft-engine/whisper,filmcraft-engine/speech-download --lib
           if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed; no release package' }
       - name: Checkout pinned native Demucs sidecar
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -104,6 +104,7 @@ jobs:
           Get-FileHash "$bundle/models/htdemucs.onnx","$bundle/models/htdemucs.json" | Format-Table
           "FILMCRAFT_STEM_BUNDLE=$bundle" >> $env:GITHUB_ENV
       - name: Upload native executables before MSI packaging
+        if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: FilmCraft-Whisper-Windows-x64-executables
@@ -114,12 +115,15 @@ jobs:
             LICENSE*
           if-no-files-found: error
       - uses: storytold/craft-common-actions/actions/install-wix@main
+        if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
         with:
           wix-version: '5.0.2'
       - name: Create original Windows MSI and portable package
+        if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
         shell: pwsh
         run: ./packaging/windows/package.ps1 -Arch x64 -SkipBuild
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
         with:
           name: FilmCraft-Whisper-Windows-x64
           path: dist/release/*

@@ -62,7 +62,12 @@ fn wav_read(path:&Path,offset:usize,n:usize)->std::result::Result<Vec<[f32;2]>,S
         if start+size>length{return Err("Truncated stem WAV".into());}
         if &h[..4]==b"fmt "&&size>=16{
             let mut b=[0u8;16];io(f.read_exact(&mut b))?;
-            format=u16::from_le_bytes([b[0],b[1]])==3&&u16::from_le_bytes([b[2],b[3]])==2&&u32::from_le_bytes(b[4..8].try_into().unwrap())==SR&&u16::from_le_bytes([b[14],b[15]])==32;
+            let tag=u16::from_le_bytes([b[0],b[1]]);
+            let float=if tag==0xfffe&&size>=40{
+                let mut ext=[0u8;24];io(f.read_exact(&mut ext))?;
+                ext[8..24]==[3,0,0,0,0,0,16,0,128,0,0,170,0,56,155,113]
+            }else{tag==3};
+            format=float&&u16::from_le_bytes([b[2],b[3]])==2&&u32::from_le_bytes(b[4..8].try_into().unwrap())==SR&&u16::from_le_bytes([b[14],b[15]])==32;
         }else if &h[..4]==b"data"{data=Some((start,size));}
         pos=start+size+(size&1);
         if format&&data.is_some(){break;}
