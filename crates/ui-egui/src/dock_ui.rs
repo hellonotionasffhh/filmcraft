@@ -495,9 +495,6 @@ impl FilmcraftApp {
         if let Some(error) = output.error {
             self.ui.status = error.error.to_string();
         }
-        if let Some(panel) = ctx.data_mut(|d| d.remove_temp::<PanelKind>(egui::Id::unique("personal-panel-expand"))) {
-            panels::keyboard::toggle_maximize(self, panel);
-        }
         for event in output.events {
             match event {
                 DockEvent::ToggleMaximize { panel, .. } => {
@@ -549,6 +546,15 @@ impl FilmcraftApp {
             if let Err(error) = result {
                 self.ui.status = error.to_string();
             }
+        }
+        let expand = ctx.data_mut(|d| {
+            let id = egui::Id::unique("personal-panel-expand");
+            let panel = d.get_temp::<PanelKind>(id);
+            d.remove::<PanelKind>(id);
+            panel
+        });
+        if let Some(panel) = expand {
+            panels::keyboard::toggle_maximize(self, panel);
         }
         if let Some((panel, pos, viewport)) = menu {
             let frame = ctx.cumulative_frame_nr();

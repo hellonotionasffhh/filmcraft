@@ -346,7 +346,7 @@ pub struct MonitorView {
 impl Default for MonitorView {
     fn default() -> Self {
         Self {
-            res: PlaybackRes::Half,
+            res: PlaybackRes::Full,
             paused_res: PlaybackRes::Full,
             high_quality: false,
             zoom: None,

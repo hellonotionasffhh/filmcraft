@@ -163,11 +163,7 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             break;
         }
         if tool_button(app, ui, r, icon, id, label, enabled) {
-            if cmd == "transcript.removeFillers" {
-                ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-filter-open"),true));
-            } else if cmd == "transcript.createCaptions" {
-                ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-caption-open"),true));
-            } else { actions.push((cmd.into(), params)); }
+            actions.push((cmd.into(), params));
         }
         x += 28.0;
     }
@@ -196,12 +192,7 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 
     // ---- segment list
-    let mut tools_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(rect.min.x+8.0,bar.max.y+2.0),vec2(rect.width()-16.0,28.0))).id_salt("transcript-review-tools"));
-    tools_ui.horizontal(|ui| {
-        if ui.button("Filters").clicked() { ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-filter-open"),true)); }
-        if ui.button("Caption settings").clicked() { ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-caption-open"),true)); }
-    });
-    let list = Rect::from_min_max(pos2(rect.min.x + 6.0, bar.max.y + 34.0), pos2(rect.max.x - 6.0, style_rect.min.y - 6.0));
+    let list = Rect::from_min_max(pos2(rect.min.x + 6.0, bar.max.y + 8.0), pos2(rect.max.x - 6.0, style_rect.min.y - 6.0));
     ui.painter().rect_filled(list, 3.0, t.app_bg);
     let q = app.ui.caption_search.to_lowercase();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list.shrink(4.0)).id_salt("caption-list"));
@@ -650,13 +641,23 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             if cmd.ends_with("extract") || cmd.ends_with("lift") {
                 app.ui.transcript_sel = None;
             }
-            actions.push((cmd.into(), params));
+            if cmd == "transcript.removeFillers" {
+                ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-filter-open"),true));
+            } else if cmd == "transcript.createCaptions" {
+                ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-caption-open"),true));
+            } else { actions.push((cmd.into(), params)); }
         }
         x += 28.0;
     }
 
+    let mut tools_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(rect.min.x+8.0,bar.max.y+2.0),vec2(rect.width()-16.0,28.0))).id_salt("transcript-review-tools"));
+    tools_ui.horizontal(|ui| {
+        if ui.button("Filters").clicked() { ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-filter-open"),true)); }
+        if ui.button("Caption settings").clicked() { ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-caption-open"),true)); }
+    });
+
     // ---- paragraphs of words
-    let list = Rect::from_min_max(pos2(rect.min.x + 6.0, bar.max.y + 8.0), pos2(rect.max.x - 6.0, rect.max.y - 4.0));
+    let list = Rect::from_min_max(pos2(rect.min.x + 6.0, bar.max.y + 34.0), pos2(rect.max.x - 6.0, rect.max.y - 4.0));
     ui.painter().rect_filled(list, 3.0, t.app_bg);
     let ph = app.session.playhead();
     let current = filmcraft_edit::transcript::word_at(words, ph);

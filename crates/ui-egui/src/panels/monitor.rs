@@ -60,7 +60,8 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     let res = mv.effective_res(playing);
     // frame pixels per screen pixel along the axis that needs the most of them
     let screen_scale = (pic.width() * ppp / frame_size.0.max(1) as f32).max(pic.height() * ppp / frame_size.1.max(1) as f32).min(1.0);
-    let scale = quantize_scale(res.scale().min(screen_scale.max(1.0 / 32.0)));
+    // Full means full sequence resolution; reduced preview sizes require a manual choice.
+    let scale = if res.scale() >= 1.0 { 1.0 } else { quantize_scale(res.scale().min(screen_scale.max(1.0 / 32.0))) };
     let frame = rate.frame_at(time);
     let rev = match target {
         Target::Item(i) => app.item_revision(i),

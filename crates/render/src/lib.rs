@@ -139,9 +139,6 @@ impl Canvas {
     fn new(w: usize, h: usize) -> Self {
         Self { img: None, frame: None, w, h }
     }
-    fn is_empty(&self) -> bool {
-        self.img.is_none() && self.frame.is_none()
-    }
     /// The image, transparent black when nothing was drawn yet.
     fn get(&mut self) -> &mut Image {
         if let Some((f, n)) = self.frame.take() {
@@ -152,12 +149,12 @@ impl Canvas {
     }
     fn set(&mut self, img: Image) {
         self.frame = None;
-        self.img = Some(img);
+        if let Some(old) = self.img.replace(img) { pool::recycle_f32(old.px); }
     }
     /// Take an opaque frame whose `n`×`n` decimation is the canvas size as the canvas, converted
     /// only when needed.
     fn set_frame(&mut self, frame: Arc<VideoFrame>, n: usize) {
-        self.img = None;
+        if let Some(old) = self.img.take() { pool::recycle_f32(old.px); }
         self.frame = Some((frame, n));
     }
     /// A copy of the current image.
@@ -300,8 +297,8 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
         }
         match item_layer_ex(project, seq, item, t, opts, sources, LayerWant { tc: &tc, allow_region: true }) {
             Some(Layer::Full { image, opacity, blend: bl, opaque }) => {
-                if canvas.is_empty() && opaque && opacity == 1.0 && bl == Blend::Normal && (image.w, image.h) == (w, h) {
-                    // mixing an opaque layer over transparent black gives the layer itself
+                if opaque && opacity == 1.0 && bl == Blend::Normal && (image.w, image.h) == (w, h) {
+                    // A fully opaque normal layer replaces everything underneath without blending.
                     canvas.set(image);
                 } else {
                     blend::composite(canvas.get(), &image, opacity, bl);
@@ -313,7 +310,7 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
                 pool::recycle_f32(image.px);
             }
             Some(Layer::Frame { frame, n, opacity, blend: bl }) => {
-                if canvas.is_empty() && opacity == 1.0 && bl == Blend::Normal && frame.decimated_size(n) == (w, h) {
+                if opacity == 1.0 && bl == Blend::Normal && frame.decimated_size(n) == (w, h) {
                     canvas.set_frame(frame, n);
                 } else {
                     let image = frame_image(&frame, n);
