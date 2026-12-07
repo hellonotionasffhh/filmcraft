@@ -631,6 +631,51 @@ fn remove_fillers(s: &mut Session, p: &Value) -> Result<Value> {
     remove_ranges(s, "Remove Filler Words", ranges)
 }
 
+/// Use selected project recordings, otherwise the active sequence's audio media.
+pub fn take_groups(s:&Session)->Vec<Vec<tx::TakeSentence>> {
+    let sources=targets(s,&json!({})).into_iter()
+        .filter_map(|item|s.project.transcripts.get(&item).map(|t|(item,t.clone())))
+        .collect::<Vec<_>>();
+    tx::group_takes(&sources)
+}
+fn assemble_takes(s:&mut Session,p:&Value)->Result<Value> {
+    let cmd="transcript.assembleTakes";
+    if u64_p(p,"revision")!=Some(s.revision) {return Err(bad(cmd,"Project changed; refresh take comparison"));}
+    let groups=take_groups(s);
+    let selected=p.get("choices").and_then(Value::as_array).ok_or_else(||bad(cmd,"Choose takes first"))?;
+    if selected.len()!=groups.len() || selected.is_empty() {return Err(bad(cmd,"Take list changed; refresh comparison"));}
+    let mut chosen=Vec::new();
+    for (g,choice) in groups.iter().zip(selected) {
+        if choice.is_null(){continue;}
+        let i=choice.as_u64().and_then(|n|usize::try_from(n).ok()).ok_or_else(||bad(cmd,"Invalid take index"))?;
+        chosen.push(g.get(i).ok_or_else(||bad(cmd,"Invalid take index"))?.clone());
+    }
+    if chosen.is_empty(){return Err(bad(cmd,"No takes selected"));}
+    let settings=s.active_sequence().ok_or(EngineError::NoSequence)?.settings.clone();
+    let rate=settings.frame_rate;
+    s.edit_group("Assemble Smart Takes",|s|{
+        let id=s.edit("Create Smart Takes Sequence",|pr,st|{
+            let id=pr.new_sequence("Smart Takes — Rough Cut",settings,1,1,None);
+            st.active_sequence=Some(id);
+            if !st.open_sequences.contains(&id){st.open_sequences.push(id);}
+            Ok(id)
+        })?;
+        let mut at=Tick::ZERO;
+        for take in &chosen {
+            let (video,audio)=s.project.source_streams(take.item);
+            let start=rate.snap(take.start);
+            let mut end=rate.snap(take.end);
+            if end<take.end{end+=rate.frame_duration();}
+            let dur=(end-start).max(rate.frame_duration());
+            s.execute("timeline.place",json!({"item":take.item.0,"track":if video{json!("V1")}else{Value::Null},"audioTrack":if audio{json!("A1")}else{Value::Null},"video":video,"audio":audio,"sourceIn":start.0,"duration":dur.0,"time":at.0,"insert":false}))?;
+            at+=dur;
+        }
+        s.set_playhead(Tick::ZERO);
+        s.events.push(crate::Event::OpenSequence(id));
+        Ok(json!({"sequence":id.0,"takes":chosen.len()}))
+    })
+}
+
 fn create_captions(s: &mut Session, p: &Value) -> Result<Value> {
     let words = sequence_words(s);
     let d = CaptionRules::default();
@@ -775,6 +820,7 @@ pub fn commands() -> Vec<CommandSpec> {
             set,
             true,
         ),
+        spec("transcript.assembleTakes", "Assemble Smart Takes", &[], r#"{"revision":n,"choices":[n|null]}"#, has_seq, assemble_takes, true),
         spec("transcript.applyReviewedCuts", "Apply Reviewed Transcript Cuts", &[], r#"{"revision":n,"sequence":id,"ranges":[{"start":tick,"end":tick}]}"#, has_transcript, apply_reviewed_cuts, true),
         spec("transcript.smartEdit", "Smart Edit", &["Sequence", "Transcript"],
             r#"{"transcribe":bool?,"pauses":bool?,"fillers":bool?,"captions":bool?,"voice":bool?,"loudness":bool?,"minSeconds":f?,"keepSeconds":f?,"model":str?}"#,

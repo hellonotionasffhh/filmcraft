@@ -479,5 +479,105 @@ pub fn blocks_to_captions(blocks: &[CaptionBlock], ctx: &mut EditCtx) -> Vec<Cap
         .collect()
 }
 
+/// An alternative take, in original source media time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TakeSentence {
+    pub item: ItemId,
+    pub start: Tick,
+    pub end: Tick,
+    pub text: String,
+    pub tokens: Vec<String>,
+}
+pub fn take_sentences(item: ItemId, transcript: &Transcript) -> Vec<TakeSentence> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let words = &transcript.words;
+    for end in 1..=words.len() {
+        let boundary = end == words.len()
+            || words[end-1].text.ends_with(['.','!','?'])
+            || end-start >= 40
+            || words.get(end).is_some_and(|w| w.start-words[end-1].end > Tick::from_seconds_f64(1.2));
+        if !boundary { continue; }
+        let span = &words[start..end];
+        let tokens: Vec<_> = span.iter().map(|w|w.normalized())
+            .filter(|w| !w.is_empty() && !DEFAULT_FILLERS.contains(&w.as_str())).collect();
+        if !tokens.is_empty() && span[span.len()-1].end > span[0].start {
+            out.push(TakeSentence { item, start:span[0].start, end:span[span.len()-1].end,
+                text:span.iter().map(|w|w.text.as_str()).collect::<Vec<_>>().join(" "), tokens });
+        }
+        start=end;
+    }
+    out
+}
+/// Word-level edit distance. Two rows, no embedding model or additional dependencies.
+fn take_distance(a:&[String],b:&[String])->usize {
+    let mut prev:Vec<usize>=(0..=b.len()).collect();
+    let mut next=vec![0;b.len()+1];
+    for (i,x) in a.iter().enumerate() {
+        next[0]=i+1;
+        for (j,y) in b.iter().enumerate() {
+            next[j+1]=(prev[j]+usize::from(x!=y)).min(prev[j+1]+1).min(next[j]+1);
+        }
+        std::mem::swap(&mut prev,&mut next);
+    }
+    prev[b.len()]
+}
+/// Conservative fuzzy matching: exact for very short phrases, small substitutions otherwise.
+/// The first recording supplies the order; unrecognized phrases stay explicitly separate.
+pub fn group_takes(sources:&[(ItemId,Arc<Transcript>)]) -> Vec<Vec<TakeSentence>> {
+    let mut groups:Vec<Vec<TakeSentence>>=Vec::new();
+    for (item, tr) in sources {
+        let mut cursor=0usize;
+        for sentence in take_sentences(*item,tr) {
+            let mut best=None;
+            for (i,g) in groups.iter().enumerate() {
+                let a=&g[0].tokens;
+                let b=&sentence.tokens;
+                let n=a.len().max(b.len());
+                let limit=if n<4 {0} else {n/4};
+                if a.len().abs_diff(b.len())>limit {continue;}
+                let d=take_distance(a,b);
+                if d>limit {continue;}
+                // Prefer the expected next sentence if two reference sentences tie.
+                let score=(d,i.abs_diff(cursor));
+                if best.as_ref().is_none_or(|(_,old)| score<*old) {best=Some((i,score));}
+            }
+            if let Some((i,_))=best {
+                groups[i].push(sentence);
+                cursor=i+1;
+            } else {
+                // Insert a new unmatched sentence after the last matched one, not at the end.
+                let i=cursor.min(groups.len());
+                groups.insert(i,vec![sentence]);
+                cursor=i+1;
+            }
+        }
+    }
+    groups
+}
+#[cfg(test)]
+mod personal_take_tests {
+    use super::*;
+    fn transcript(text:&str)->Arc<Transcript>{
+        Arc::new(Transcript { words:text.split_whitespace().enumerate().map(|(i,w)|
+            filmcraft_project::Word::new(w,Tick::from_seconds_f64(i as f64*0.3),Tick::from_seconds_f64(i as f64*0.3+0.25))).collect(),..Default::default() })
+    }
+    #[test]
+    fn minor_changes_match_and_unrelated_text_stays_separate() {
+        let groups=group_takes(&[
+            (ItemId(1),transcript("Today I will design a professional logo. Then we discuss typography.")),
+            (ItemId(2),transcript("Today I will create a professional logo. Then we discuss typography. Another entirely different sentence.")),
+        ]);
+        assert_eq!(groups.len(),3);
+        assert_eq!(groups[0].len(),2);
+        assert_eq!(groups[1].len(),2);
+        assert_eq!(groups[2].len(),1);
+    }
+    #[test]
+    fn short_unrelated_phrases_do_not_match() {
+        let groups=group_takes(&[(ItemId(1),transcript("Good design.")),(ItemId(2),transcript("Bad design."))]);
+        assert_eq!(groups.len(),2);
+    }
+}
 #[cfg(test)]
 mod tests;

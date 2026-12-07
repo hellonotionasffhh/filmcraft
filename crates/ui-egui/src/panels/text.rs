@@ -735,6 +735,7 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut apply = false;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
         ui.heading("Smart Edit");
+        if ui.button("Compare takes").clicked(){ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-takes-open"),true));}
         ui.label("Create a reversible rough cut in one step.");
         ui.separator();
         ui.add_enabled(speech, egui::Checkbox::new(&mut options.transcribe, "Transcribe missing English dialogue"));
@@ -797,12 +798,69 @@ fn caption_rules(o:&CaptionSettings)->filmcraft_edit::transcript::CaptionRules {
         max_duration:filmcraft_time::Tick::from_seconds_f64(o.max.max(o.min)),gap_frames:o.gap,
         ..Default::default()}
 }
+#[derive(Clone, Default)]
+struct TakeReview {
+    revision:Option<u64>,
+    sequence:Option<filmcraft_project::ItemId>,
+    selected_media:Vec<filmcraft_project::ItemId>,
+    groups:std::sync::Arc<Vec<Vec<filmcraft_edit::transcript::TakeSentence>>>,
+    choices:Vec<Option<usize>>,
+}
+fn take_review_window(app:&mut FilmcraftApp,ctx:&egui::Context) {
+    let id=egui::Id::unique("personal-takes-open");
+    let mut open=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
+    if !open{return;}
+    let key=id.with("review");
+    let mut review=ctx.data(|d|d.get_temp::<TakeReview>(key)).unwrap_or_default();
+    let revision=app.session.revision;
+    let sequence=app.session.state.active_sequence;
+    let selection=app.session.state.project_selection.clone();
+    if review.revision!=Some(revision)||review.sequence!=sequence||review.selected_media!=selection {
+        review.groups=std::sync::Arc::new(filmcraft_engine::transcript::take_groups(&app.session));
+        review.choices=vec![Some(0);review.groups.len()];
+        review.revision=Some(revision);review.sequence=sequence;review.selected_media=selection;
+    }
+    let mut preview=None;
+    let mut assemble=false;
+    egui::Window::new("Smart Take Comparison").id(id.with("window")).open(&mut open).default_width(440.0).show(ctx,|ui|{
+        ui.label("Transcribe your recordings first. Select them in Project, or place them in the sequence. Review every sentence before assembling.");
+        ui.label(format!("{} sentence groups · {} with alternatives",review.groups.len(),review.groups.iter().filter(|g|g.len()>1).count()));
+        egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{
+            for (i,group) in review.groups.iter().enumerate(){
+                ui.separator();
+                ui.horizontal(|ui|{ui.strong(format!("Sentence {}",i+1));if group.len()==1 {ui.label("No other match");}
+                    let mut keep=review.choices[i].is_some();
+                    if ui.checkbox(&mut keep,"Include").changed(){review.choices[i]=keep.then_some(0);}
+                });
+                for (j,take) in group.iter().enumerate(){
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.radio(review.choices[i]==Some(j),format!("Take {}",j+1)).clicked(){review.choices[i]=Some(j);}
+                        if ui.small_button("Preview source").clicked(){preview=Some((take.item,take.start));}
+                        ui.label(&take.text);
+                    });
+                }
+            }
+        });
+        ui.label("Creates a separate rough-cut sequence. All original recordings and your existing sequence stay intact.");
+        assemble=ui.add_enabled(review.choices.iter().any(Option::is_some),egui::Button::new("Assemble chosen takes")).clicked();
+    });
+    if let Some((item,start))=preview {
+        if let Err(e)=app.session.execute("source.open",json!({"item":item.0})).and_then(|_|app.session.execute("source.setPlayhead",json!({"time":start.0}))){app.ui.status=e.to_string();}
+    }
+    if assemble {
+        match app.session.execute("transcript.assembleTakes",json!({"revision":revision,"choices":review.choices})) {
+            Ok(_)=>open=false,Err(e)=>app.ui.status=e.to_string(),
+        }
+    }
+    ctx.data_mut(|d|{d.insert_temp(id,open);d.insert_temp(key,review);});
+}
 pub fn review_windows(app:&mut FilmcraftApp,ctx:&egui::Context) {
     use filmcraft_edit::transcript as tx;
     use filmcraft_time::{Tick,TICKS_PER_SECOND};
     let Some(seq)=app.session.state.active_sequence else {return};
     let rev=app.session.revision;
     let rate=app.session.sequence_rate();
+    take_review_window(app,ctx);
     let filter_open=egui::Id::unique("personal-filter-open");
     let mut open=ctx.data(|d|d.get_temp::<bool>(filter_open)).unwrap_or(false);
     if open {
