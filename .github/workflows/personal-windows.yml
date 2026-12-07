@@ -75,6 +75,34 @@ jobs:
         run: |
           cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-edit -p filmcraft-render -p filmcraft-engine --features filmcraft-engine/whisper,filmcraft-engine/speech-download --lib
           if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed; no release package' }
+      - name: Checkout pinned native Demucs sidecar
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: HRSadeghi/demucs-onnx
+          ref: 757ab9face37c20edd2e08ac82410da82320763b
+          path: demucs-native
+          persist-credentials: false
+      - name: Build isolated offline stem separation bundle
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'stem-engine'
+          $target = Join-Path $env:GITHUB_WORKSPACE 'demucs-target'
+          cargo build --release --locked --manifest-path demucs-native/rust/Cargo.toml --target-dir $target
+          if ($LASTEXITCODE -ne 0) { throw 'Native stem engine failed' }
+          New-Item -ItemType Directory -Force -Path "$bundle/models" | Out-Null
+          Copy-Item "$target/release/demucs-onnx.exe" $bundle
+          Get-ChildItem "$target/release" -Filter '*.dll' -File | Copy-Item -Destination $bundle
+          Copy-Item demucs-native/LICENSE "$bundle/LICENSE-demucs.txt"
+          & "$bundle/demucs-onnx.exe" devices
+          if ($LASTEXITCODE -ne 0) { throw 'Stem engine startup failed' }
+          $revision = '9128f6e'
+          $modelRepo = 'https://huggingface.co/HRSadeghi/demucs-onnx'
+          foreach ($name in 'htdemucs.onnx','htdemucs.json') {
+            Invoke-WebRequest "$modelRepo/resolve/$revision/$name" -OutFile "$bundle/models/$name"
+          }
+          if ((Get-Item "$bundle/models/htdemucs.onnx").Length -lt 100000000) { throw 'Incomplete stem model' }
+          Get-FileHash "$bundle/models/htdemucs.onnx","$bundle/models/htdemucs.json" | Format-Table
+          "FILMCRAFT_STEM_BUNDLE=$bundle" >> $env:GITHUB_ENV
       - name: Upload native executables before MSI packaging
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

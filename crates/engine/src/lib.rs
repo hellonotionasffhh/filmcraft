@@ -64,6 +64,7 @@ pub mod source_monitor;
 pub mod still_migration;
 pub mod sync;
 pub mod transcript;
+pub mod stems;
 pub mod trim;
 pub mod voiceover;
 
@@ -580,6 +581,7 @@ pub struct Session {
     /// Scene Edit Detection jobs whose results are applied when they finish.
     pub scene_jobs: Vec<scene_detect::PendingScene>,
     pub speech_jobs: Vec<transcript::PendingSpeech>,
+    pub stem_jobs: Vec<stems::PendingStem>,
     pub silence_job: Option<transcript::PendingSilence>,
     pub silence_review: Option<transcript::SilenceReview>,
     /// Effect presets (built-in + the user's, persisted in the data directory).
@@ -696,6 +698,7 @@ impl Session {
             mask_jobs: Vec::new(),
             scene_jobs: Vec::new(),
             speech_jobs: Vec::new(),
+            stem_jobs: Vec::new(),
             silence_job: None,
             silence_review: None,
             presets: Default::default(),
@@ -800,6 +803,7 @@ impl Session {
         masks::poll(self);
         scene_detect::poll(self);
         transcript::poll(self);
+        stems::poll(self);
         export_tools::pump_queue(self, false);
         panels::log_jobs(self);
         let Some(p) = self.persistence.as_mut() else { return };

@@ -76,7 +76,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         x += g.size().x + 22.0;
     }
-    let row=Rect::from_min_size(pos2(rect.min.x+PAD,rect.min.y+29.0),vec2((rect.width()-2.0*PAD).max(1.0),26.0));
+    let row=Rect::from_min_size(pos2(rect.min.x+PAD,rect.min.y+29.0),vec2((rect.width()-2.0*PAD).max(1.0),52.0));
     let mut quick=ui.new_child(egui::UiBuilder::new().max_rect(row).id_salt("personal-audio-tools"));
     quick.horizontal(|ui|{
         if ui.add_enabled(!items.is_empty(),egui::Button::new("Crisp voice")).clicked(){
@@ -86,7 +86,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-reference-loudness"),true));
         }
     });
-    let body = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 58.0), rect.max);
+    if quick.add_enabled(items.len()==1,egui::Button::new("Separate vocals / background")).on_hover_text("Offline Demucs model. Creates two WAV files, preserving the original clip.").clicked(){
+        ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-stem-dialog"),true));
+    }
+    let body = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 85.0), rect.max);
     if tab == "Browse" {
         browse(ui, &mut cx, body, &presets, &items);
     } else {
@@ -116,6 +119,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
 /// Reference selection is explicit; no change to the reference clip.
 pub fn reference_window(app:&mut FilmcraftApp,ctx:&egui::Context){
+    stem_dialog(app,ctx);
     let id=egui::Id::unique("personal-reference-loudness");
     let mut open=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
     if !open{return;}
@@ -700,4 +704,19 @@ fn save_icon(p: &Painter, r: Rect, col: Color32) {
     p.line_segment([at(0.5, 0.05), at(0.5, 0.62)], s);
     p.add(egui::Shape::line(vec![at(0.28, 0.42), at(0.5, 0.64), at(0.72, 0.42)], s));
     p.add(egui::Shape::line(vec![at(0.08, 0.6), at(0.08, 0.92), at(0.92, 0.92), at(0.92, 0.6)], s));
+}
+
+fn stem_dialog(app:&mut FilmcraftApp,ctx:&egui::Context){
+    let id=egui::Id::unique("personal-stem-dialog");
+    let mut open=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
+    if !open{return;}
+    let mut apply=false;
+    egui::Window::new("Separate vocals and background").id(id.with("window")).open(&mut open).show(ctx,|ui|{
+        ui.label("Creates separate Vocals and Music and sound effects WAV files from the selected clip.");
+        ui.label("Processing is offline, in a separate process with two CPU threads. Results are estimates; some vocals or effects can leak between stems.");
+        if !filmcraft_engine::stems::available(){ui.label("Offline Stem Engine is missing. Use the complete portable package.");}
+        apply=ui.add_enabled(filmcraft_engine::stems::available(),egui::Button::new("Separate audio")).clicked();
+    });
+    if apply{match app.session.execute("audio.separateStems",json!({})){Ok(_)=>open=false,Err(e)=>app.ui.status=e.to_string()}}
+    ctx.data_mut(|d|d.insert_temp(id,open));
 }

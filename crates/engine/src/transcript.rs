@@ -156,14 +156,14 @@ pub struct PendingSpeech {
     output: Arc<std::sync::Mutex<Option<Vec<(ItemId, Transcript)>>>>,
     smart_edit: Option<Value>,
 }
-fn speech_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn speech_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-fn speech_job(s: &Session, label: String) -> crate::Job {
+pub(crate) fn speech_job(s: &Session, label: String) -> crate::Job {
     crate::Job { id: s.jobs.iter().map(|j| j.id).max().unwrap_or(0)+1,
         label, progress: Default::default(), result: Default::default() }
 }
-fn finish_speech_job(job: &crate::Job, r: std::result::Result<String,String>, elapsed: f64) {
+pub(crate) fn finish_speech_job(job: &crate::Job, r: std::result::Result<String,String>, elapsed: f64) {
     use std::sync::atomic::Ordering;
     let report = match r {
         Ok(status) => {
@@ -296,7 +296,7 @@ fn apply_silence(s:&mut Session,p:&Value)->Result<Value>{
 }
 fn speech_busy(s: &Session) -> bool {
     use std::sync::atomic::Ordering;
-    s.silence_job.is_some() || !s.speech_jobs.is_empty() || s.jobs.iter().any(|j| j.label.starts_with("Downloading Whisper")
+    !s.stem_jobs.is_empty() || s.silence_job.is_some() || !s.speech_jobs.is_empty() || s.jobs.iter().any(|j| j.label.starts_with("Downloading Whisper")
         && !j.progress.finished.load(Ordering::Acquire))
 }
 /// GUI path: native worker, bounded parallelism, chunked decode, real recognizer progress, cancel.
