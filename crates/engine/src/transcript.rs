@@ -432,6 +432,72 @@ fn create_captions(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"track": tid.0, "captions": n}))
 }
 
+/// A deliberately conservative rough-cut pipeline. Every successful action is grouped
+/// into one undo entry, and an error rolls the entire project edit back.
+fn smart_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let transcribe = bool_p(p, "transcribe").unwrap_or(true);
+    let pauses = bool_p(p, "pauses").unwrap_or(true);
+    let fillers = bool_p(p, "fillers").unwrap_or(false);
+    let captions = bool_p(p, "captions").unwrap_or(true);
+    let voice = bool_p(p, "voice").unwrap_or(false);
+    let loudness = bool_p(p, "loudness").unwrap_or(false);
+    if ![transcribe, pauses, fillers, captions, voice, loudness].into_iter().any(|v| v) {
+        return Err(bad("transcript.smartEdit", "choose at least one action"));
+    }
+    let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let ids: Vec<u64> = seq.audio_tracks.iter().flat_map(|t| &t.items).filter(|it| it.enabled)
+        .filter_map(|it| media_item(s, it.item)).collect::<BTreeSet<_>>().into_iter()
+        .filter(|id| !s.project.transcripts.contains_key(id)).map(|id| id.0).collect();
+    let selected_audio: Vec<u64> = crate::essential_sound::targets(s, &json!({}))
+        .into_iter().map(|id| id.0).collect();
+    if (voice || loudness) && selected_audio.is_empty() {
+        return Err(bad("transcript.smartEdit", "select the dialogue clips before enabling audio enhancement"));
+    }
+    let minimum = f64_p(p, "minSeconds").unwrap_or(0.8).clamp(0.2, 10.0);
+    let padding = f64_p(p, "keepSeconds").unwrap_or(0.15).clamp(0.0, 0.5);
+    s.edit_group("Smart Edit", |s| {
+        let mut report = serde_json::Map::new();
+        if transcribe && !ids.is_empty() {
+            let mut params = json!({"items": ids, "language": "en", "diarize": false});
+            if let Some(model) = str_p(p, "model") {
+                params["model"] = json!(model);
+            }
+            report.insert("transcription".into(), generate(s, &params)?);
+        }
+        if (pauses || fillers || captions) && sequence_words(s).is_empty() {
+            return Err(bad("transcript.smartEdit", "no transcript; enable English transcription or import one first"));
+        }
+        // Enhance before cutting so split clips inherit their original dialogue effects.
+        // Only explicitly selected dialogue audio is processed; never touch all music tracks.
+        if voice {
+            report.insert("voice".into(), s.execute("essentialSound.applyPreset",
+                json!({"clips": selected_audio, "type": "dialogue", "preset": "Balanced Voice"}))?);
+        }
+        if loudness {
+            if !voice {
+                s.execute("essentialSound.setType", json!({"clips": selected_audio, "type": "dialogue"}))?;
+            }
+            report.insert("loudness".into(), s.execute("essentialSound.autoMatch",
+                json!({"clips": selected_audio}))?);
+        }
+        if fillers {
+            report.insert("fillers".into(), remove_fillers(s, &json!({}))?);
+        }
+        if pauses {
+            report.insert("pauses".into(), remove_pauses(s, &json!({"minSeconds": minimum, "keepSeconds": padding}))?);
+        }
+        if captions {
+            // Never overwrite or double up an existing caption track.
+            if s.active_sequence().is_some_and(|q| q.caption_tracks.iter().any(|t| !t.captions.is_empty())) {
+                report.insert("captions".into(), json!({"skipped": "existing captions preserved"}));
+            } else {
+                report.insert("captions".into(), create_captions(s, &json!({"name":"Smart Edit"}))?);
+            }
+        }
+        Ok(Value::Object(report))
+    })
+}
+
 fn models(_: &mut Session, _: &Value) -> Result<Value> {
     let dir = models_dir();
     Ok(json!({
@@ -484,6 +550,9 @@ pub fn commands() -> Vec<CommandSpec> {
             set,
             true,
         ),
+        spec("transcript.smartEdit", "Smart Edit", &["Sequence", "Transcript"],
+            r#"{"transcribe":bool?,"pauses":bool?,"fillers":bool?,"captions":bool?,"voice":bool?,"loudness":bool?,"minSeconds":f?,"keepSeconds":f?,"model":str?}"#,
+            has_seq, smart_edit, true),
         spec("transcript.delete", "Delete Transcript", &["Sequence", "Transcript"], r#"{"items":[id]?}"#, has_transcripts, delete, true),
         spec("transcript.inspect", "Inspect Transcript", &[], r#"{"paragraphGapSeconds":f?}"#, always, inspect, false),
         spec("transcript.search", "Search Transcript", &[], r#"{"query":str}"#, always, search, false),

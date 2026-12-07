@@ -16,7 +16,7 @@ use crate::FilmcraftApp;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 
-const TABS: [&str; 3] = ["Transcript", "Captions", "Graphics"];
+const TABS: [&str; 4] = ["Transcript", "Captions", "Graphics", "Smart Edit"];
 
 /// The width a tab label needs: 7 px per character, which the strip was laid out with for Latin
 /// text, or the label as drawn if that is wider (Japanese glyphs are about twice as wide, and a
@@ -59,6 +59,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     match app.ui.text_tab.as_str() {
         "Captions" => captions(app, ui, body),
         "Transcript" => transcript(app, ui, body),
+        "Smart Edit" => smart_edit(app, ui, body),
         _ => graphics(app, ui, body),
     }
 }
@@ -682,6 +683,71 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     run(app, ui, actions);
 }
 
+#[derive(Clone)]
+struct SmartEditOptions {
+    transcribe: bool,
+    pauses: bool,
+    fillers: bool,
+    captions: bool,
+    voice: bool,
+    loudness: bool,
+    minimum: f64,
+    padding: f64,
+}
+
+impl Default for SmartEditOptions {
+    fn default() -> Self {
+        Self { transcribe: true, pauses: true, fillers: false, captions: true, voice: false,
+            loudness: false, minimum: 0.8, padding: 0.15 }
+    }
+}
+
+fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
+    let t = app.tokens;
+    if app.session.active_sequence().is_none() {
+        crate::dock::placeholder(ui, rect, &t, "Open a sequence to use Smart Edit");
+        return;
+    }
+    let key = egui::Id::unique("personal-smart-edit-options");
+    let mut options = ui.data(|d| d.get_temp::<SmartEditOptions>(key)).unwrap_or_default();
+    let speech = filmcraft_speech_available(app);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(10.0)).id_salt("personal-smart-edit"));
+    let mut apply = false;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
+        ui.heading("Smart Edit");
+        ui.label("Create a reversible rough cut in one step.");
+        ui.separator();
+        ui.add_enabled(speech, egui::Checkbox::new(&mut options.transcribe, "Transcribe missing English dialogue"));
+        if !speech {
+            ui.label("Speech recognition unavailable in this build; import a transcript first.");
+        }
+        ui.checkbox(&mut options.pauses, "Remove long pauses");
+        ui.checkbox(&mut options.fillers, "Remove filler words");
+        if options.pauses {
+            ui.add(egui::Slider::new(&mut options.minimum, 0.2..=3.0).text("Minimum pause (s)"));
+            ui.add(egui::Slider::new(&mut options.padding, 0.0..=0.5).text("Keep each side (s)"));
+        }
+        ui.separator();
+        ui.checkbox(&mut options.captions, "Generate captions (keep existing captions)");
+        ui.separator();
+        ui.label("Audio — selected dialogue clips only");
+        ui.checkbox(&mut options.voice, "Balanced voice enhancement");
+        ui.checkbox(&mut options.loudness, "Auto-match dialogue loudness");
+        ui.add_space(8.0);
+        ui.label("Original media is unchanged. One Undo reverses the whole edit.");
+        let resp = ui.button("Apply Smart Edit");
+        app.auto.add("text.smartEdit.apply", resp.rect, "Apply Smart Edit");
+        apply = resp.clicked();
+    });
+    ui.data_mut(|d| d.insert_temp(key, options.clone()));
+    if apply {
+        let p = json!({"transcribe": speech && options.transcribe, "pauses": options.pauses,
+            "fillers": options.fillers, "captions": options.captions, "voice": options.voice,
+            "loudness": options.loudness, "minSeconds": options.minimum, "keepSeconds": options.padding});
+        run(app, ui, vec![("transcript.smartEdit".into(), p)]);
+    }
+}
+
 fn filmcraft_speech_available(app: &FilmcraftApp) -> bool {
     app.session.transcriber.is_some() || filmcraft_engine::transcript::speech_available()
 }
@@ -695,6 +761,20 @@ fn style_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, track_idx: us
     child.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
         caption_style_actions_menu(app, ui, tr.id.0, actions);
+        let resp = ui.button("Select all captions");
+        app.auto.add("text.captions.selectAll", resp.rect, "Select all captions on track");
+        if resp.clicked() {
+            let ids: Vec<u64> = tr.captions.iter().map(|c| c.id.0).collect();
+            actions.push(("captions.select".into(), json!({"captions": ids})));
+        }
+        let mut margin = st.margin;
+        let resp = ui.add(crate::widgets::number_drag(&mut margin).range(0.0..=0.45).speed(0.002).prefix("Margin "));
+        app.auto.add("text.captions.style.margin", resp.rect, "Caption track position margin");
+        if !(resp.drag_stopped() && crate::framework::escape_pressed(ui.ctx()))
+            && (resp.drag_stopped() || (resp.changed() && !resp.dragged()))
+        {
+            actions.push(("captions.setStyle".into(), json!({"track": tr.id.0, "margin": margin})));
+        }
         let r =
             crate::legacy_dropdown::Dropdown::from_id_salt(("caption-font", tr.id.0)).selected_text(&st.font).width(130.0).height(400.0).show_ui(ui, |ui| {
                 if !filmcraft_text::fonts::system_scanned() {

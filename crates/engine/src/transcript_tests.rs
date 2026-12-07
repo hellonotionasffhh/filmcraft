@@ -179,3 +179,35 @@ fn generate_without_a_transcriber() {
     let r = s.execute("transcript.generate", json!({})).unwrap();
     assert!(r["items"].as_array().unwrap().len() >= 2, "{r}");
 }
+
+#[test]
+fn smart_edit_groups_rough_cut_and_preserves_caption_track() {
+    let (mut s, item, _) = session();
+    s.execute("transcript.generate", json!({"items": [item.0]})).unwrap();
+    let before = s.active_sequence().unwrap().duration();
+    let result = s.execute("transcript.smartEdit", json!({"transcribe":false, "fillers":true,
+        "pauses":true, "minSeconds":1.0, "keepSeconds":0.1, "captions":true})).unwrap();
+    assert_eq!(result["fillers"]["removed"], 1);
+    assert_eq!(result["pauses"]["removed"], 1);
+    assert_eq!(result["captions"]["captions"], 2);
+    assert!(s.active_sequence().unwrap().duration() < before);
+    s.active_sequence().unwrap().check().unwrap();
+    let count = s.active_sequence().unwrap().caption_tracks.len();
+    let repeated = s.execute("transcript.smartEdit", json!({"transcribe":false,
+        "pauses":false,"fillers":false,"captions":true})).unwrap();
+    assert!(repeated["captions"]["skipped"].is_string());
+    assert_eq!(s.active_sequence().unwrap().caption_tracks.len(), count);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().duration(), before);
+    assert!(words(&mut s).contains(&"um".to_string()));
+    s.execute("edit.redo", json!({})).unwrap();
+    assert!(s.active_sequence().unwrap().duration() < before);
+}
+
+#[test]
+fn smart_edit_without_transcript_refuses_instead_of_cutting() {
+    let (mut s, _, _) = session();
+    let before = s.active_sequence().unwrap().duration();
+    assert!(s.execute("transcript.smartEdit", json!({"transcribe":false,"pauses":true})).is_err());
+    assert_eq!(s.active_sequence().unwrap().duration(), before);
+}
