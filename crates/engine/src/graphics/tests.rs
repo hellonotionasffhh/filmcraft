@@ -139,7 +139,15 @@ fn new_text_makes_a_graphic_clip_above_the_footage() {
     let ls = layers(&s, clip);
     assert_eq!(ls.len(), 1);
     assert_eq!(text_of(&ls[0]), "Hello");
-    assert_eq!((ls[0].transform.position.x, ls[0].transform.position.y), (200.0, 300.0));
+    let layer = &ls[0];
+    let corner = filmcraft_render::graphic_clip::layer_matrix(layer).apply(filmcraft_geom::Vec2::ZERO);
+    assert_eq!((corner.x, corner.y), (200.0, 300.0), "centering the pivot must not shift typed text");
+    let bounds = filmcraft_render::graphic_clip::layer_local_bounds(layer);
+    assert_eq!(
+        (layer.transform.anchor.x, layer.transform.anchor.y),
+        (f64::from((bounds[0] + bounds[2]) * 0.5), f64::from((bounds[1] + bounds[3]) * 0.5)),
+        "new text rotates around its center",
+    );
 
     // a second text layer in the same clip, then a shape
     let r2 = s.execute("graphics.newText", json!({"text": "World", "clip": clip.0})).unwrap();
@@ -636,8 +644,9 @@ fn text_type_converts_both_ways_and_keeps_the_text_in_place() {
         let mut s = demo();
         let r = s.execute("graphics.newText", json!({"text": FOX, "position": [270, 400], "box": [500, 150], "size": 60})).unwrap();
         let clip = ClipId(r["clip"].as_u64().unwrap());
-        // scaled and turned, so that the anchor arithmetic matters
-        s.execute("graphics.set", json!({"clip": clip.0, "props": {"align": align, "scale": 150, "scale_width": 150, "rotation": 20}})).unwrap();
+        // Explicitly choose a corner anchor to test a custom pivot (new text defaults to center).
+        // Scale and turn it so that changing the internal coordinates has visible consequences.
+        s.execute("graphics.set", json!({"clip": clip.0, "props": {"align": align, "anchor": [0, 0], "scale": 150, "scale_width": 150, "rotation": 20}})).unwrap();
         let hidden = line_starts(&s, clip, 0);
         assert_eq!(hidden.len(), 2, "the box hides the third line");
         s.execute("graphics.set", json!({"clip": clip.0, "props": {"boxHeight": 0}})).unwrap();
@@ -991,4 +1000,52 @@ fn applied_effects_render_the_same_before_or_after_the_intrinsic_ones() {
         s.execute("effects.setParam", json!({"clip": clip, "effect": effect, "param": param, "value": value})).unwrap();
     }
     check(s, clip, "video clip");
+}
+
+#[test]
+fn animating_matching_graphic_states_sets_native_keys_and_undoes_once() {
+    let mut s = demo();
+    let a = s.execute("graphics.newText", json!({"text": "Headline", "position": [120.0, 160.0], "time": 0, "seconds": 2})).unwrap()["clip"]
+        .as_u64().unwrap();
+    let b = s.execute("graphics.newText", json!({"text": "Headline", "position": [260.0, 190.0], "seconds": 2, "frame": 72})).unwrap()["clip"]
+        .as_u64().unwrap();
+    let before = s.project.clone();
+    let value = s.execute("graphics.animateBetween", json!({"from": a, "to": b})).unwrap();
+    assert!(value["properties"].as_u64().unwrap() > 0);
+
+    let position = |s: &Session, clip: u64| {
+        let item = s.active_sequence().unwrap().find_item(ClipId(clip)).unwrap().1;
+        item.effects[layer_indices(&item.effects)[0]].param("position").unwrap().clone()
+    };
+    let a_position = position(&s, a);
+    let b_position = position(&s, b);
+    assert_eq!(a_position.keyframes.len(), 2);
+    assert_eq!(a_position.keyframes[1].value, b_position.value);
+    assert_ne!(a_position.keyframes[0].value, b_position.value);
+    assert!(b_position.keyframes.is_empty());
+    s.undo().unwrap();
+    assert_eq!(s.project, before);
+}
+
+#[test]
+fn auto_layout_keeps_a_fixed_gap_when_text_wraps() {
+    let mut s = demo();
+    let clip = s.execute("graphics.newText", json!({"text": "Short", "position": [250, 150], "size": 50})).unwrap()["clip"].as_u64().unwrap();
+    s.execute("graphics.newText", json!({"clip": clip, "text": "Following", "position": [550, 150], "size": 50})).unwrap();
+    let bounds = |s: &Session| {
+        let q = s.active_sequence().unwrap();
+        let item = q.find_item(ClipId(clip)).unwrap().1;
+        filmcraft_render::graphic_clip::item_layer_specs(item, item.source_in, (q.settings.width, q.settings.height))
+            .into_iter().map(|(_, l)| filmcraft_render::graphic_clip::layer_bounds(&l)).collect::<Vec<_>>()
+    };
+    let original = bounds(&s);
+    s.execute("graphics.autoStackHorizontal", json!({"clip": clip, "layers": [0, 1], "gap": 30})).unwrap();
+    let first = bounds(&s);
+    assert!((first[1][0] - first[0][2] - 30.0).abs() < 0.01);
+    s.execute("graphics.setText", json!({"clip": clip, "layer": 0, "text": "A much longer title"})).unwrap();
+    let reflow = bounds(&s);
+    assert!(reflow[1][0] > first[1][0]);
+    assert!((reflow[1][0] - reflow[0][2] - 30.0).abs() < 0.01);
+    s.execute("graphics.removeAutoStack", json!({"clip": clip, "layers": [1]})).unwrap();
+    assert!((bounds(&s)[1][0] - original[1][0]).abs() < 0.01);
 }

@@ -274,6 +274,8 @@ pub struct MediaAnalysisPrefs {
     pub default_language: String,
     /// Speech model (`transcript.models`).
     pub whisper_model: String,
+    /// Use 8-bit weight matrices to reduce RAM; never changes the model download.
+    pub whisper_low_memory: bool,
 }
 
 impl Default for MediaAnalysisPrefs {
@@ -287,6 +289,7 @@ impl Default for MediaAnalysisPrefs {
             language_auto_detect: false,
             default_language: "en".into(),
             whisper_model: filmcraft_speech::models::DEFAULT_MODEL.into(),
+            whisper_low_memory: false,
         }
     }
 }

@@ -120,13 +120,18 @@ impl Transcriber for FixedTranscriber {
 
 /// Load the transcriber for catalogue model `id` from `models_dir` (feature `whisper`).
 pub fn load(models_dir: &std::path::Path, id: &str) -> Result<std::sync::Arc<dyn Transcriber>, SpeechError> {
+    load_with_quantization(models_dir, id, false)
+}
+
+pub fn load_with_quantization(models_dir: &std::path::Path, id: &str, q8: bool) -> Result<std::sync::Arc<dyn Transcriber>, SpeechError> {
+    let _ = q8;
     let m = models::find(id).ok_or_else(|| SpeechError::UnknownModel(id.into()))?;
     if !models::installed(models_dir, m) {
         return Err(SpeechError::NotInstalled(id.into()));
     }
     #[cfg(feature = "whisper")]
     {
-        Ok(std::sync::Arc::new(whisper::Whisper::load(&models::model_dir(models_dir, m), m.id)?))
+        Ok(std::sync::Arc::new(whisper::Whisper::load_with_quantization(&models::model_dir(models_dir, m), m.id, q8)?))
     }
     #[cfg(not(feature = "whisper"))]
     {

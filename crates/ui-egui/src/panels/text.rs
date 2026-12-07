@@ -607,6 +607,8 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         let model = app.session.prefs.media_analysis.whisper_model.clone();
         let mut child=ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.min.x+10.0,r.max.y+10.0),rect.max)).id_salt("speech-model-actions"));
+        let mut low_memory = app.session.prefs.media_analysis.whisper_low_memory;
+        let mut low_memory_changed = false;
         child.horizontal_wrapped(|ui| {
             if ui.button(format!("Download {model}")).on_hover_text("Download the selected speech model once for offline use").clicked() {
                 actions.push(("transcript.downloadBackground".into(),json!({"model":model})));
@@ -614,7 +616,17 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let mut threads=speech_threads(ui);
             ui.add(egui::Slider::new(&mut threads,1..=4).text("CPU threads"));
             ui.data_mut(|d|d.insert_temp(egui::Id::unique("speech-cpu-threads"),threads));
+            low_memory_changed = ui.checkbox(&mut low_memory, tl!("Low-memory transcription"))
+                .on_hover_text(tl!("Use 8-bit model weights in RAM. It uses the same download and can change recognition slightly."))
+                .changed();
         });
+        if low_memory_changed {
+            let mut prefs = app.session.prefs.clone();
+            prefs.media_analysis.whisper_low_memory = low_memory;
+            if let Err(error) = app.session.set_prefs(prefs) {
+                app.session.error_toast("transcript.settings", error.to_string());
+            }
+        }
         run(app, ui, actions);
         return;
     }

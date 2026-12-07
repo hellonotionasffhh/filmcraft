@@ -279,3 +279,53 @@ fn open_demo_project_clears_saved_path_so_save_does_not_overwrite() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn save_and_reopen_restores_both_history_stacks() {
+    let d = temp_dir("persistent-history");
+    let path = d.join("edit.fcproj").to_string_lossy().to_string();
+    let mut first = demo();
+    first.execute("file.saveAs", json!({ "path": path })).unwrap();
+    let start = first.project.clone();
+    first.execute("sequence.addEdit", json!({ "seconds": 1.0 })).unwrap();
+    let midway = first.project.clone();
+    first.execute("sequence.addEdit", json!({ "seconds": 2.0 })).unwrap();
+    let end = first.project.clone();
+    assert_ne!(start, midway);
+    assert_ne!(midway, end);
+    first.undo().unwrap();
+    first.execute("file.save", json!({})).unwrap();
+
+    let mut reopened = Session::default();
+    reopened.execute("file.open", json!({ "path": path })).unwrap();
+    assert_eq!(reopened.project, midway);
+    reopened.redo().unwrap();
+    assert_eq!(reopened.project, end);
+    reopened.undo().unwrap();
+    reopened.undo().unwrap();
+    assert_eq!(reopened.project, start);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn saved_history_keeps_the_latest_hundred_steps() {
+    let d = temp_dir("persistent-history-limit");
+    let path = d.join("edit.fcproj").to_string_lossy().to_string();
+    let mut s = Session::default();
+    s.execute("file.saveAs", json!({ "path": path })).unwrap();
+    for i in 0..110 {
+        s.edit(&format!("Edit {i}"), |p, _| {
+            p.root.name = format!("Editing step {i}");
+            Ok(())
+        }).unwrap();
+    }
+    s.execute("file.save", json!({})).unwrap();
+    let mut reopened = Session::default();
+    reopened.execute("file.open", json!({ "path": path })).unwrap();
+    assert_eq!(reopened.undo().as_deref(), Some("Edit 109"));
+    for _ in 0..99 {
+        assert!(reopened.undo().is_some());
+    }
+    assert!(reopened.undo().is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}

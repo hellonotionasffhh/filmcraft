@@ -733,6 +733,149 @@ fn stack_layers(s:&mut Session,p:&Value,vertical:bool)->Result<Value>{
     Ok(json!({"clip":clip.0,"layers":layers,"gap":gap}))
 }
 
+/// Create a live stack rather than baking fixed positions into its children.
+fn set_auto_stack(s: &mut Session, p: &Value, direction: Option<bool>) -> Result<Value> {
+    use filmcraft_project::graphic_design::{LayerStack, MAX_LAYER_STACKS, MAX_STACK_CHILDREN};
+    const CMD: &str = "graphics.autoStack";
+    let clip = target_clip(s, p).ok_or_else(|| bad(CMD, "Select a graphic"))?;
+    let layers = layers_p(s, clip, p)?;
+    if layers.is_empty() || layers.len() > MAX_STACK_CHILDREN || (direction.is_some() && layers.len() < 2) {
+        return Err(bad(CMD, format!("Select between two and {MAX_STACK_CHILDREN} layers to stack")));
+    }
+    let (mut boxes, _) = layer_boxes(s, clip, &layers)?;
+    if let Some(vertical) = direction {
+        let axis = if vertical { 1 } else { 0 };
+        boxes.sort_by(|a, b| a.2[axis].total_cmp(&b.2[axis]));
+    }
+    let gap = f64_p(p, "gap").filter(|x| x.is_finite()).unwrap_or(24.0).clamp(0.0, 10_000.0);
+    let count = s.edit_sequence(if direction.is_some() { "Create Auto Layout Stack" } else { "Remove Auto Layout Stack" }, |q, _, _| {
+        let (track, _) = q.find_item(clip).ok_or(filmcraft_edit::EditError::NoItem(clip))?;
+        if q.video_tracks.iter().any(|t| t.id == track && t.locked) {
+            return Err(bad(CMD, "The selected graphic is on a locked track"));
+        }
+        let (_, item) = q.find_item_mut(clip).ok_or(filmcraft_edit::EditError::NoItem(clip))?;
+        ensure_layer_uids(&mut item.effects);
+        let mut children = Vec::new();
+        for (idx, _, _) in &boxes {
+            let e = item.effects.get(*idx).ok_or_else(|| bad(CMD, "A selected layer is missing"))?;
+            if direction.is_some() && e.layer.as_deref().is_some_and(|l| l.pin.is_some()) {
+                return Err(bad(CMD, "Remove existing pins from selected layers before stacking them"));
+            }
+            let uid = filmcraft_project::gtemplate::layer_uid(e);
+            if uid != 0 && !children.contains(&uid) { children.push(uid); }
+        }
+        let meta = item.graphic.get_or_insert_with(Default::default);
+        let before = meta.stacks.len();
+        // Removing a stack restores its members' original independent positions.
+        meta.stacks.retain(|stack| !stack.children.iter().any(|id| children.contains(id)));
+        match direction {
+            None if before == meta.stacks.len() => return Err(bad(CMD, "No selected layer is in a stack")),
+            Some(vertical) => {
+                if children.len() < 2 || meta.stacks.len() >= MAX_LAYER_STACKS {
+                    return Err(bad(CMD, "Too few distinct layers or too many stacks in this graphic"));
+                }
+                meta.stacks.push(LayerStack { vertical, gap, children });
+            }
+            None => {}
+        }
+        Ok(meta.stacks.len())
+    })?;
+    Ok(json!({"clip": clip.0, "stacks": count}))
+}
+
+/// Animate the first of two selected graphics toward the second, matching uniquely named
+/// layers of the same type in both states. Leave existing keyframes and the target alone.
+fn animate_between_graphics(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "graphics.animateBetween";
+    const PROPS: &[&str] = &["position", "anchor", "scale", "rotation", "opacity", "fill_color", "stroke_width", "corner_radius"];
+    let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let (from, to) = match (u64_p(p, "from"), u64_p(p, "to")) {
+        (Some(a), Some(b)) => (ClipId(a), ClipId(b)),
+        (None, None) => selected_graphic_pair(s).map_err(|e| bad(CMD, e))?,
+        _ => return Err(bad(CMD, "Specify both graphic clips")),
+    };
+    if from == to || !is_graphic(s, q, from) || !is_graphic(s, q, to) {
+        return Err(bad(CMD, "Select two different graphics"));
+    }
+    let (track, a) = q.find_item(from).ok_or_else(|| bad(CMD, "No starting graphic"))?;
+    let (_, b) = q.find_item(to).ok_or_else(|| bad(CMD, "No destination graphic"))?;
+    if s.project.source_graphics.contains_key(&a.item) {
+        return Err(bad(CMD, "Use an independent starting graphic so linked instances are not altered"));
+    }
+    if q.video_tracks.iter().any(|t| t.id == track && t.locked) {
+        return Err(bad(CMD, "The starting graphic is on a locked track"));
+    }
+    let first = a.effect_time_at(a.start);
+    let last = a.effect_time_at(a.end() - q.settings.frame_rate.frame_duration());
+    let dest = b.effect_time_at(b.start);
+    if last <= first {
+        return Err(bad(CMD, "The starting graphic must play forwards for at least two frames"));
+    }
+
+    let names = |effects: &[EffectInstance]| -> Vec<(usize, String)> {
+        layer_indices(effects).into_iter().enumerate().filter_map(|(layer, i)| {
+            let e = effects.get(i)?;
+            e.enabled.then(|| (i, layer_display_name(e, layer)))
+        }).collect()
+    };
+    let start_layers = names(&a.effects);
+    let end_layers = names(&b.effects);
+    let mut plan = Vec::new();
+    for (index, name) in &start_layers {
+        let Some(a) = a.effects.get(*index) else { continue };
+        if start_layers.iter().filter(|(_, n)| n == name).count() != 1 {
+            continue;
+        }
+        let mut candidates = end_layers.iter().filter(|(_, n)| n == name).filter_map(|(i, _)| b.effects.get(*i));
+        let Some(b) = candidates.next() else { continue };
+        if b.effect != a.effect || candidates.next().is_some() {
+            continue;
+        }
+        for &field in PROPS {
+            let Some((f, t)) = a.param(field).zip(b.param(field)) else { continue };
+            if !f.keyframes.is_empty() {
+                continue;
+            }
+            let end = t.value_at(dest);
+            if f.value != end && std::mem::discriminant(&f.value) == std::mem::discriminant(&end) {
+                plan.push((*index, field, f.value.clone(), end));
+            }
+        }
+    }
+    if plan.is_empty() {
+        return Err(bad(CMD, "No matching named layers with unanimated properties to tween"));
+    }
+    let animated = plan.len();
+    s.edit_sequence("Animate Between Graphics", |q, _, _| {
+        let (_, clip) = q.find_item_mut(from).ok_or(filmcraft_edit::EditError::NoItem(from))?;
+        for (index, field, start, end) in plan {
+            let prm = clip.effects.get_mut(index).and_then(|e| e.params.get_mut(field))
+                .ok_or_else(|| bad(CMD, "A matched layer changed before it could be animated"))?;
+            prm.put_keyframe(first, start);
+            prm.put_keyframe(last, end);
+            if let Some(k) = prm.keyframes.first_mut() {
+                k.interp = filmcraft_project::Interpolation::AutoBezier;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(json!({"from": from.0, "to": to.0, "properties": animated}))
+}
+
+fn selected_graphic_pair(s: &Session) -> std::result::Result<(ClipId, ClipId), String> {
+    let q = s.active_sequence().ok_or_else(|| "Select two graphics".to_string())?;
+    let mut clips = s.state.selection.iter().copied();
+    let pair = clips.next().zip(clips.next());
+    let Some((first, second)) = pair.filter(|_| clips.next().is_none()) else {
+        return Err("Select exactly two graphics".into());
+    };
+    if !is_graphic(s, q, first) || !is_graphic(s, q, second) {
+        return Err("Select two graphics".into());
+    }
+    let start = |id| q.find_item(id).map(|(_, it)| it.start);
+    Ok(if start(first) <= start(second) { (first, second) } else { (second, first) })
+}
+
 /// Graphics ▸ Distribute: equal centre spacing, or (`space`) equal gaps between the layers.
 fn distribute_layers(s: &mut Session, p: &Value, vertical: bool, space: bool) -> Result<Value> {
     let clip = target_clip(s, p).ok_or_else(|| bad("graphics.distribute", "no graphic clip"))?;
@@ -1005,6 +1148,13 @@ fn menu_commands() -> Vec<CommandSpec> {
         align_cmd!("graphics.alignSelection.top", "Top", S, "top", AlignTo::Selection, has_two_layers),
         align_cmd!("graphics.alignSelection.vcenter", "Center Vertically", S, "vcenter", AlignTo::Selection, has_two_layers),
         align_cmd!("graphics.alignSelection.bottom", "Bottom", S, "bottom", AlignTo::Selection, has_two_layers),
+        spec(
+            "graphics.animateBetween", "Animate Between Graphics", &["Graphics"], None, r#"{"from":id?,"to":id?}"#,
+            has_seq, animate_between_graphics,
+        ),
+        spec("graphics.autoStackVertical", "Auto Layout Vertically", D, None, r#"{"clip":id?,"layers":[n]?,"gap":f?}"#, has_graphic, |s,p|set_auto_stack(s,p,Some(true))),
+        spec("graphics.autoStackHorizontal", "Auto Layout Horizontally", D, None, r#"{"clip":id?,"layers":[n]?,"gap":f?}"#, has_graphic, |s,p|set_auto_stack(s,p,Some(false))),
+        spec("graphics.removeAutoStack", "Remove Auto Layout", D, None, r#"{"clip":id?,"layers":[n]?}"#, has_graphic, |s,p|set_auto_stack(s,p,None)),
         spec("graphics.stackVertically", "Stack Vertically", D, None, r#"{"clip":id?,"layers":[n]?,"gap":f?}"#, has_two_layers, |s,p|stack_layers(s,p,true)),
         spec("graphics.stackHorizontally", "Stack Horizontally", D, None, r#"{"clip":id?,"layers":[n]?,"gap":f?}"#, has_two_layers, |s,p|stack_layers(s,p,false)),
         spec("graphics.distributeVertically", "Distribute Vertically", D, None, ALIGN_PARAMS, has_three_layers, |s, p| distribute_layers(s, p, true, false)),

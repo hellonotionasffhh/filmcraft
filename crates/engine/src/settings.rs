@@ -120,7 +120,8 @@ pub fn apply_media_scaling(ti: &mut filmcraft_project::TrackItem, scaling: &str,
     }
     match scaling {
         "scaleToFrameSize" => ti.scale_to_frame = true,
-        "setToFrameSize" => {
+        "fitOversized" if src.0 <= f64::from(frame.0) && src.1 <= f64::from(frame.1) => {}
+        "fitOversized" | "setToFrameSize" => {
             let fit = (frame.0 as f64 / src.0).min(frame.1 as f64 / src.1);
             if let Some(m) = ti.effects.iter_mut().find(|e| e.effect == "motion") {
                 m.params.insert("scale".into(), filmcraft_project::Param::new(filmcraft_project::ParamValue::Float((fit * 1000.0).round() / 10.0)));

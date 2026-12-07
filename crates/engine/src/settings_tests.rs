@@ -233,7 +233,7 @@ fn v1_preferences_migrate_and_bad_values_are_repaired() {
     assert_eq!(p.playback.step_many_frames, 5, "new key gets its default");
     assert_eq!((p.trim.large_trim_offset, p.trim.playhead_determines_loop), (12, true));
     assert!(p.media.enable_proxies);
-    assert_eq!(p.media.default_media_scaling, "none");
+    assert_eq!(p.media.default_media_scaling, "fitOversized");
     assert_eq!(p.guides.templates[0].name, "T");
     assert_eq!(p.timeline, settings::TimelinePrefs::default());
     assert_eq!(p.labels.colors.len(), 16);
@@ -442,6 +442,10 @@ fn default_media_scaling() {
         let c = filmcraft_project::ClipId(r["clips"][0].as_u64().unwrap());
         s.active_sequence().unwrap().find_item(c).unwrap().1.clone()
     };
+    let default_fit = place(&mut s);
+    assert!(!default_fit.scale_to_frame);
+    assert_eq!(default_fit.effect("motion").unwrap().params["scale"].value, ParamValue::Float(50.0));
+    set(&mut s, "media.defaultMediaScaling", json!("none"));
     let none = place(&mut s);
     assert!(!none.scale_to_frame);
     assert_eq!(none.effect("motion").unwrap().params["scale"].value, ParamValue::Float(100.0));

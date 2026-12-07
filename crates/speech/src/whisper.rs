@@ -65,6 +65,11 @@ impl Whisper {
     /// Load a model directory (`config.json`, `generation_config.json`, `tokenizer.json`,
     /// `model.safetensors`).
     pub fn load(dir: &Path, id: &str) -> Result<Self, SpeechError> {
+        Self::load_with_quantization(dir, id, false)
+    }
+
+    /// Opt into lower steady-state RAM with 8-bit matrix weights, using the same offline files.
+    pub fn load_with_quantization(dir: &Path, id: &str, q8: bool) -> Result<Self, SpeechError> {
         let read = |n: &str| std::fs::read(dir.join(n)).map_err(|e| SpeechError::Model(format!("{}: {e}", dir.join(n).display())));
         let cfg: Config = serde_json::from_slice(&read("config.json")?).map_err(|e| SpeechError::Model(format!("config.json: {e}")))?;
         let gen_cfg: serde_json::Value = serde_json::from_slice(&read("generation_config.json")?).unwrap_or_default();
@@ -80,8 +85,8 @@ impl Whisper {
             .as_array()
             .map(|a| a.iter().filter_map(|x| x.as_u64().map(|v| v as u32)).collect())
             .unwrap_or_else(|| vec![220, tok.eot]);
-        let model = Model::load(cfg, weights).map_err(merr)?;
-        Ok(Self { id: id.to_string(), model: Mutex::new(model), tok, alignment_heads, suppress, begin_suppress })
+        let model = Model::load(cfg, weights, q8).map_err(merr)?;
+        Ok(Self { id: if q8 { format!("{id}-q8") } else { id.to_string() }, model: Mutex::new(model), tok, alignment_heads, suppress, begin_suppress })
     }
 
     pub fn languages(&self) -> Vec<String> {

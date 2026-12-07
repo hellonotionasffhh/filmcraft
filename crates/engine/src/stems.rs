@@ -4,7 +4,6 @@
 use std::io::{Read,Seek,SeekFrom,Write};
 use std::path::{Path,PathBuf};
 use std::sync::atomic::Ordering;
-use filmcraft_time::Tick;
 use serde_json::{Value,json};
 use crate::{EngineError,Result,Session,Job};
 use crate::commands::{CommandSpec,has_seq,bad};
@@ -57,7 +56,7 @@ fn wav_read(path:&Path,offset:usize,n:usize)->std::result::Result<Vec<[f32;2]>,S
     let mut pos=12u64;
     while pos+8<=length{
         io(f.seek(SeekFrom::Start(pos)))?;let mut h=[0u8;8];io(f.read_exact(&mut h))?;
-        let size=u32::from_le_bytes(h[4..8].try_into().unwrap()) as u64;
+        let size=u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as u64;
         let start=pos+8;
         if start+size>length{return Err("Truncated stem WAV".into());}
         if &h[..4]==b"fmt "&&size>=16{
@@ -67,7 +66,7 @@ fn wav_read(path:&Path,offset:usize,n:usize)->std::result::Result<Vec<[f32;2]>,S
                 let mut ext=[0u8;24];io(f.read_exact(&mut ext))?;
                 ext[8..24]==[3,0,0,0,0,0,16,0,128,0,0,170,0,56,155,113]
             }else{tag==3};
-            format=float&&u16::from_le_bytes([b[2],b[3]])==2&&u32::from_le_bytes(b[4..8].try_into().unwrap())==SR&&u16::from_le_bytes([b[14],b[15]])==32;
+            format=float&&u16::from_le_bytes([b[2],b[3]])==2&&u32::from_le_bytes([b[4], b[5], b[6], b[7]])==SR&&u16::from_le_bytes([b[14],b[15]])==32;
         }else if &h[..4]==b"data"{data=Some((start,size));}
         pos=start+size+(size&1);
         if format&&data.is_some(){break;}
@@ -81,7 +80,7 @@ fn wav_read(path:&Path,offset:usize,n:usize)->std::result::Result<Vec<[f32;2]>,S
     for part in frames.chunks_mut(8192){
         let b=&mut bytes[..part.len()*8];io(f.read_exact(b))?;
         for (dst,src) in part.iter_mut().zip(b.chunks_exact(8)){
-            for c in 0..2{let v=f32::from_le_bytes(src[c*4..c*4+4].try_into().unwrap());dst[c]=if v.is_finite(){v}else{0.0};}
+            for c in 0..2{let i=c*4;let v=f32::from_le_bytes([src[i],src[i+1],src[i+2],src[i+3]]);dst[c]=if v.is_finite(){v}else{0.0};}
         }
     }Ok(frames)
 }

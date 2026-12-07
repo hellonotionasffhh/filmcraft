@@ -317,6 +317,7 @@ fn generate_background(s: &mut Session, p: &Value) -> Result<Value> {
             else { Err(EngineError::Other("No untranscribed audio media in this sequence".into())) };
     }
     let model = str_p(p,"model").unwrap_or(&s.prefs.media_analysis.whisper_model).to_string();
+    let low_memory = bool_p(p, "lowMemory").unwrap_or(s.prefs.media_analysis.whisper_low_memory);
     let installed = s.transcriber.clone();
     let dir = models_dir();
     if installed.is_none() {
@@ -353,7 +354,7 @@ fn generate_background(s: &mut Session, p: &Value) -> Result<Value> {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| e.to_string())?;
             let rec = match installed {
                 Some(r) => r,
-                None => pool.install(|| filmcraft_speech::load(dir.as_deref().ok_or_else(|| SpeechError::Io("No speech model directory".into()))?, &model)).map_err(|e|e.to_string())?,
+                None => pool.install(|| filmcraft_speech::load_with_quantization(dir.as_deref().ok_or_else(|| SpeechError::Io("No speech model directory".into()))?, &model, low_memory)).map_err(|e|e.to_string())?,
             };
             let mut completed = Vec::new();
             let mut base = 0u64;
@@ -945,7 +946,7 @@ pub fn commands() -> Vec<CommandSpec> {
         spec("transcript.delete", "Delete Transcript", &["Sequence", "Transcript"], r#"{"items":[id]?}"#, has_transcripts, delete, true),
         spec("transcript.inspect", "Inspect Transcript", &[], r#"{"paragraphGapSeconds":f?}"#, always, inspect, false),
         spec("transcript.search", "Search Transcript", &[], r#"{"query":str}"#, always, search, false),
-        spec("transcript.generateBackground", "Transcribe in Background", &[], r#"{"sequence":bool?,"onlyMissing":bool?,"model":str?,"threads":n?,"language":str?,"diarize":bool?,"smartEdit":object?}"#, can_transcribe, generate_background, false),
+        spec("transcript.generateBackground", "Transcribe in Background", &[], r#"{"sequence":bool?,"onlyMissing":bool?,"model":str?,"threads":n?,"language":str?,"diarize":bool?,"lowMemory":bool?,"smartEdit":object?}"#, can_transcribe, generate_background, false),
         spec("transcript.downloadBackground", "Download Speech Model in Background", &[], r#"{"model":str?}"#, can_download, download_background, false),
         spec("transcript.models", "List Speech Models", &[], "{}", always, models, false),
         spec("transcript.downloadModel", "Download Speech Model", &[], r#"{"model":"whisper-base"?}"#, can_download, download_model, true),

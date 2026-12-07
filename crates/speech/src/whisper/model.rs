@@ -11,6 +11,7 @@
 //! The decoder keeps a key/value cache for incremental decoding and can return the cross-attention
 //! logits of chosen heads (word alignment).
 
+use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::{Conv1d, Conv1dConfig, Embedding, LayerNorm, Linear, VarBuilder};
 
@@ -31,18 +32,48 @@ pub struct Config {
 /// Most attention heads a model may declare.
 const MAX_HEADS: usize = 64;
 
+/// The weights are either floating point or block-quantized; computation and bias stay f32.
+enum Projection {
+    Dense(Linear),
+    Quantized(QMatMul, Option<Tensor>),
+}
+
+impl Projection {
+    fn new(input: usize, output: usize, bias: bool, q8: bool, vb: VarBuilder) -> Result<Self> {
+        if q8 && input.is_multiple_of(GgmlDType::Q8_0.block_size()) {
+            let weight = vb.get((output, input), "weight")?;
+            let offset = if bias { Some(vb.get(output, "bias")?) } else { None };
+            Ok(Self::Quantized(QMatMul::from_qtensor(QTensor::quantize(&weight, GgmlDType::Q8_0)?)?, offset))
+        } else {
+            Ok(Self::Dense(
+                if bias { candle_nn::linear(input, output, vb)? } else { candle_nn::linear_no_bias(input, output, vb)? },
+            ))
+        }
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(op) => op.forward(x),
+            Self::Quantized(op, bias) => {
+                let y = op.forward(&x.contiguous()?)?;
+                if let Some(bias) = bias { y.broadcast_add(bias) } else { Ok(y) }
+            }
+        }
+    }
+}
+
 struct Attention {
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    out: Linear,
+    q: Projection,
+    k: Projection,
+    v: Projection,
+    out: Projection,
     heads: usize,
     /// cached keys/values (self-attention: grows; cross-attention: the audio's, computed once)
     cache: Option<(Tensor, Tensor)>,
 }
 
 impl Attention {
-    fn new(d: usize, heads: usize, vb: VarBuilder) -> Result<Self> {
+    fn new(d: usize, heads: usize, q8: bool, vb: VarBuilder) -> Result<Self> {
         // from config.json: zero heads divided by zero in `forward`, and the count sizes every
         // attention-logit tensor (released Whisper models use 6 to 20)
         if heads == 0 || heads > MAX_HEADS {
@@ -52,10 +83,10 @@ impl Attention {
             candle_core::bail!("config.json: d_model {d} is not divisible by {heads} attention heads");
         }
         Ok(Self {
-            q: candle_nn::linear(d, d, vb.pp("q_proj"))?,
-            k: candle_nn::linear_no_bias(d, d, vb.pp("k_proj"))?,
-            v: candle_nn::linear(d, d, vb.pp("v_proj"))?,
-            out: candle_nn::linear(d, d, vb.pp("out_proj"))?,
+            q: Projection::new(d, d, true, q8, vb.pp("q_proj"))?,
+            k: Projection::new(d, d, false, q8, vb.pp("k_proj"))?,
+            v: Projection::new(d, d, true, q8, vb.pp("v_proj"))?,
+            out: Projection::new(d, d, true, q8, vb.pp("out_proj"))?,
             heads,
             cache: None,
         })
@@ -115,24 +146,24 @@ struct Block {
     attn: Attention,
     attn_ln: LayerNorm,
     cross: Option<(Attention, LayerNorm)>,
-    fc1: Linear,
-    fc2: Linear,
+    fc1: Projection,
+    fc2: Projection,
     mlp_ln: LayerNorm,
 }
 
 impl Block {
-    fn new(d: usize, heads: usize, cross: bool, vb: VarBuilder) -> Result<Self> {
+    fn new(d: usize, heads: usize, cross: bool, q8: bool, vb: VarBuilder) -> Result<Self> {
         let cross = if cross {
-            Some((Attention::new(d, heads, vb.pp("encoder_attn"))?, candle_nn::layer_norm(d, 1e-5, vb.pp("encoder_attn_layer_norm"))?))
+            Some((Attention::new(d, heads, q8, vb.pp("encoder_attn"))?, candle_nn::layer_norm(d, 1e-5, vb.pp("encoder_attn_layer_norm"))?))
         } else {
             None
         };
         Ok(Self {
-            attn: Attention::new(d, heads, vb.pp("self_attn"))?,
+            attn: Attention::new(d, heads, q8, vb.pp("self_attn"))?,
             attn_ln: candle_nn::layer_norm(d, 1e-5, vb.pp("self_attn_layer_norm"))?,
             cross,
-            fc1: candle_nn::linear(d, 4 * d, vb.pp("fc1"))?,
-            fc2: candle_nn::linear(4 * d, d, vb.pp("fc2"))?,
+            fc1: Projection::new(d, 4 * d, true, q8, vb.pp("fc1"))?,
+            fc2: Projection::new(4 * d, d, true, q8, vb.pp("fc2"))?,
             mlp_ln: candle_nn::layer_norm(d, 1e-5, vb.pp("final_layer_norm"))?,
         })
     }
@@ -167,7 +198,7 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &Config, q8: bool, vb: VarBuilder) -> Result<Self> {
         let d = cfg.d_model;
         let c1 = Conv1dConfig { padding: 1, stride: 1, ..Default::default() };
         let c2 = Conv1dConfig { padding: 1, stride: 2, ..Default::default() };
@@ -175,7 +206,7 @@ impl Encoder {
             conv1: candle_nn::conv1d(cfg.num_mel_bins, d, 3, c1, vb.pp("conv1"))?,
             conv2: candle_nn::conv1d(d, d, 3, c2, vb.pp("conv2"))?,
             pos: vb.get((cfg.max_source_positions, d), "embed_positions.weight")?,
-            blocks: (0..cfg.encoder_layers).map(|i| Block::new(d, cfg.encoder_attention_heads, false, vb.pp(format!("layers.{i}")))).collect::<Result<_>>()?,
+            blocks: (0..cfg.encoder_layers).map(|i| Block::new(d, cfg.encoder_attention_heads, false, q8, vb.pp(format!("layers.{i}")))).collect::<Result<_>>()?,
             ln: candle_nn::layer_norm(d, 1e-5, vb.pp("layer_norm"))?,
         })
     }
@@ -195,9 +226,10 @@ impl Encoder {
 }
 
 pub struct Decoder {
-    tok: Embedding,
-    /// The token embedding transposed (d, vocab), contiguous: the output projection.
-    tok_t: Tensor,
+    tok: Option<Embedding>,
+    tok_t: Option<Tensor>,
+    /// In reduced-memory mode only, this shared table serves both token lookup and logits.
+    quantized_tokens: Option<QMatMul>,
     pos: Tensor,
     blocks: Vec<Block>,
     ln: LayerNorm,
@@ -206,14 +238,22 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &Config, q8: bool, vb: VarBuilder) -> Result<Self> {
         let d = cfg.d_model;
         let tok = candle_nn::embedding(cfg.vocab_size, d, vb.pp("embed_tokens"))?;
+        let (tok, quantized_tokens) = if q8 && d.is_multiple_of(GgmlDType::Q8_0.block_size()) {
+            let op = QMatMul::from_qtensor(QTensor::quantize(tok.embeddings(), GgmlDType::Q8_0)?)?;
+            (None, Some(op))
+        } else {
+            (Some(tok), None)
+        };
+        let tok_t = tok.as_ref().map(|t| t.embeddings().t()?.contiguous()).transpose()?;
         Ok(Self {
-            tok_t: tok.embeddings().t()?.contiguous()?,
             tok,
+            tok_t,
+            quantized_tokens,
             pos: vb.get((cfg.max_target_positions, d), "embed_positions.weight")?,
-            blocks: (0..cfg.decoder_layers).map(|i| Block::new(d, cfg.decoder_attention_heads, true, vb.pp(format!("layers.{i}")))).collect::<Result<_>>()?,
+            blocks: (0..cfg.decoder_layers).map(|i| Block::new(d, cfg.decoder_attention_heads, true, q8, vb.pp(format!("layers.{i}")))).collect::<Result<_>>()?,
             ln: candle_nn::layer_norm(d, 1e-5, vb.pp("layer_norm"))?,
             offset: 0,
         })
@@ -239,7 +279,11 @@ impl Decoder {
         let t = tokens.len();
         let offset = if cached { self.offset } else { 0 };
         let ids = Tensor::new(tokens, dev)?.unsqueeze(0)?;
-        let mut x = self.tok.forward(&ids)?.broadcast_add(&self.pos.narrow(0, offset, t)?)?;
+        let mut x = match (&self.tok, &self.quantized_tokens) {
+            (Some(tok), _) => tok.forward(&ids)?,
+            (_, Some(tok)) => tok.embedding(&ids)?,
+            _ => candle_core::bail!("no token embedding"),
+        }.broadcast_add(&self.pos.narrow(0, offset, t)?)?;
         let mask = if t > 1 { Some(Self::mask(t, offset, dev)?) } else { None };
         let mut picked = Vec::new();
         for (li, b) in self.blocks.iter_mut().enumerate() {
@@ -257,7 +301,11 @@ impl Decoder {
             self.offset += t;
         }
         let x = self.ln.forward(&x)?;
-        let logits = x.broadcast_matmul(&self.tok_t)?;
+        let logits = match (&self.tok_t, &self.quantized_tokens) {
+            (Some(tok), _) => x.broadcast_matmul(tok)?,
+            (_, Some(tok)) => tok.forward(&x.contiguous()?)?,
+            _ => candle_core::bail!("no output projection"),
+        };
         let qk = if picked.is_empty() { None } else { Some(Tensor::stack(&picked, 0)?) };
         Ok((logits, qk))
     }
@@ -271,11 +319,11 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn load(cfg: Config, weights: Vec<u8>) -> Result<Self> {
+    pub fn load(cfg: Config, weights: Vec<u8>, q8: bool) -> Result<Self> {
         let device = Device::Cpu;
         let vb = VarBuilder::from_buffered_safetensors(weights, DType::F32, &device)?;
         let vb = vb.pp("model");
-        Ok(Self { encoder: Encoder::new(&cfg, vb.pp("encoder"))?, decoder: Decoder::new(&cfg, vb.pp("decoder"))?, cfg, device })
+        Ok(Self { encoder: Encoder::new(&cfg, q8, vb.pp("encoder"))?, decoder: Decoder::new(&cfg, q8, vb.pp("decoder"))?, cfg, device })
     }
 
     pub fn last_logits(logits: &Tensor) -> Result<Vec<f32>> {
@@ -292,11 +340,11 @@ mod head_tests {
     fn head_counts_that_cannot_split_d_model_are_errors() {
         let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
         for heads in [0, 7, 1 << 20] {
-            assert!(Attention::new(384, heads, vb.clone()).is_err(), "{heads} heads");
+            assert!(Attention::new(384, heads, false, vb.clone()).is_err(), "{heads} heads");
         }
-        let why = |d: usize, heads: usize| Attention::new(d, heads, vb.clone()).err().map(|e| e.to_string()).unwrap_or_default();
+        let why = |d: usize, heads: usize| Attention::new(d, heads, false, vb.clone()).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(why(65, 65).contains("outside"), "{}", why(65, 65));
         assert!(why(384, 7).contains("not divisible"), "{}", why(384, 7));
-        assert!(Attention::new(384, 6, vb).is_ok());
+        assert!(Attention::new(384, 6, false, vb).is_ok());
     }
 }

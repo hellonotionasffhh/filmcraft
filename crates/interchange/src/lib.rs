@@ -46,7 +46,6 @@ mod common;
 mod comp;
 mod timeline_model;
 pub use craft_audio::essence_pcm as wav;
-#[cfg(test)]
 mod xml;
 
 use std::collections::{BTreeMap, HashMap};

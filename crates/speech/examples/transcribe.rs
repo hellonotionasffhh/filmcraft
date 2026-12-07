@@ -11,8 +11,10 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let dir = std::path::PathBuf::from(args.next().expect("model dir"));
     let id = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let args: Vec<_> = args.collect();
+    let q8 = args.iter().any(|a| a == "--q8");
     let t0 = std::time::Instant::now();
-    let w = filmcraft_speech::whisper::Whisper::load(&dir, &id).expect("load");
+    let w = filmcraft_speech::whisper::Whisper::load_with_quantization(&dir, &id, q8).expect("load");
     eprintln!("loaded {id} in {:.2}s", t0.elapsed().as_secs_f64());
     let mut show_words = false;
     let mut diarize = false;
@@ -20,6 +22,7 @@ fn main() {
     let (mut errs, mut words, mut audio_s, mut cpu_s) = (0.0, 0usize, 0.0, 0.0);
     for a in args {
         match a.as_str() {
+            "--q8" => {}
             "--words" => show_words = true,
             "--diarize" => diarize = true,
             l if l.starts_with("--lang=") => language = Some(l[7..].to_string()),

@@ -643,6 +643,26 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     }
                 }
             });
+            if app.session.state.graphic_layers.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(14.0);
+                    for (cmd, label) in [
+                        ("graphics.autoStackHorizontal", tl!("Auto Layout Horizontally")),
+                        ("graphics.autoStackVertical", tl!("Auto Layout Vertically")),
+                    ] {
+                        let r = ui.small_button(label);
+                        cx.autos.push((cmd.into(), r.rect, label.into()));
+                        if r.clicked() {
+                            cx.actions.push((cmd.into(), json!({"clip": clip.0})));
+                        }
+                    }
+                });
+            }
+            if it.graphic.as_deref().is_some_and(|g| !g.stacks.is_empty())
+                && ui.small_button(tl!("Remove Auto Layout")).clicked()
+            {
+                cx.actions.push(("graphics.removeAutoStack".into(), json!({"clip": clip.0})));
+            }
             cx.point(ui, tl!("Position"), "position");
             cx.point(ui, tl!("Anchor point"), "anchor");
             cx.number(ui, tl!("Scale"), NumberField { id: "scale", speed: 0.5, range: (0.0, 100_000.0), decimals: 0, unit: " %" });

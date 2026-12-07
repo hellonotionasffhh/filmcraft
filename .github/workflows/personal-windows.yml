@@ -52,6 +52,7 @@ jobs:
         with:
           key: personal-whisper-windows-x64
           shared-key: personal-whisper-windows-x64
+          cache-on-failure: true
       - name: Build native FilmCraft with offline Whisper and existing neural voices
         shell: pwsh
         env:
@@ -68,12 +69,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Transcript command missing' }
           & $cli describe transcript.removePauses
           if ($LASTEXITCODE -ne 0) { throw 'Pause removal command missing' }
+      - name: Exercise the native save, reopen, undo and redo workflow
+        shell: pwsh
+        run: |
+          $cli = './target/x86_64-pc-windows-msvc/release/filmcraft-cli.exe'
+          $project = Join-Path $env:RUNNER_TEMP 'personal-qa.fcproj'
+          $script = Join-Path $env:RUNNER_TEMP 'personal-qa.jsonl'
+          @(
+            '{"id":"file.newSequence","params":{"name":"QA","width":320,"height":240,"fps":24}}',
+            '{"id":"graphics.newText","params":{"text":"First","frame":0,"seconds":2}}',
+            '{"id":"graphics.newText","params":{"text":"Second","frame":72,"seconds":2}}'
+          ) | Set-Content -LiteralPath $script
+          & $cli run $script --save-as $project
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $project)) { throw 'Creating and saving graphics failed' }
+          $undo = (& $cli --project $project --save exec edit.undo)
+          if ($LASTEXITCODE -ne 0 -or !($undo | ConvertFrom-Json).undone) { throw 'Undo did not survive reopening' }
+          $redo = (& $cli --project $project exec edit.redo)
+          if ($LASTEXITCODE -ne 0 -or !($redo | ConvertFrom-Json).redone) { throw 'Redo did not survive reopening' }
       - name: Run regression tests before packaging
         shell: pwsh
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
         run: |
-          cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-edit -p filmcraft-render -p filmcraft-engine -p filmcraft-captions -p filmcraft-interchange --features filmcraft-engine/whisper,filmcraft-engine/speech-download --lib
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-edit -p filmcraft-render -p filmcraft-engine -p filmcraft-captions -p filmcraft-interchange -p filmcraft-speech --features filmcraft-engine/whisper,filmcraft-engine/speech-download --lib
           if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed; no release package' }
       - name: Checkout pinned native Demucs sidecar
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -95,13 +113,20 @@ jobs:
           Copy-Item demucs-native/LICENSE "$bundle/LICENSE-demucs.txt"
           & "$bundle/demucs-onnx.exe" devices
           if ($LASTEXITCODE -ne 0) { throw 'Stem engine startup failed' }
-          $revision = '9128f6e'
+          $revision = '9128f6ee0f1b8e333b5b8d12613aefb3bebc249a'
           $modelRepo = 'https://huggingface.co/HRSadeghi/demucs-onnx'
           foreach ($name in 'htdemucs.onnx','htdemucs.json') {
             Invoke-WebRequest "$modelRepo/resolve/$revision/$name" -OutFile "$bundle/models/$name"
           }
-          if ((Get-Item "$bundle/models/htdemucs.onnx").Length -lt 100000000) { throw 'Incomplete stem model' }
-          Get-FileHash "$bundle/models/htdemucs.onnx","$bundle/models/htdemucs.json" | Format-Table
+          $expected = @{
+            'htdemucs.onnx' = 'abaac48bc8fd55fa672268c8f13228b9b00f52f0c4cd10945048982eca4643bc'
+            'htdemucs.json' = 'd808ba80fc27032bf9e035af8de7efc1c31306a3c156322e1c56d8312f3b4117'
+          }
+          foreach ($name in $expected.Keys) {
+            if ((Get-FileHash "$bundle/models/$name" -Algorithm SHA256).Hash -ine $expected[$name]) {
+              throw "Unexpected hash for $name"
+            }
+          }
           "FILMCRAFT_STEM_BUNDLE=$bundle" >> $env:GITHUB_ENV
       - name: Upload native executables before MSI packaging
         if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}

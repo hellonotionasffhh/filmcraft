@@ -1,9 +1,11 @@
 //! Minimal XML writer and read helpers over `roxmltree`.
 
+#[cfg(test)]
 use std::fmt::Write as _;
 
 use roxmltree::Node;
 
+#[cfg(test)]
 pub(crate) fn escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -22,6 +24,7 @@ pub(crate) fn escape(s: &str) -> String {
 
 /// Like `escape`, but also encodes whitespace that attribute-value
 /// normalization would otherwise turn into spaces.
+#[cfg(test)]
 pub(crate) fn escape_attr(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -36,11 +39,13 @@ pub(crate) fn escape_attr(s: &str) -> String {
 }
 
 /// Pretty-printing XML writer (two-space indent, one element per line).
+#[cfg(test)]
 pub(crate) struct XmlWriter {
     out: String,
     stack: Vec<String>,
 }
 
+#[cfg(test)]
 impl XmlWriter {
     pub fn new(doctype: Option<&str>) -> Self {
         let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -104,10 +109,12 @@ pub(crate) fn child<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>>
     n.children().find(|c| c.is_element() && c.tag_name().name() == name)
 }
 
+#[cfg(test)]
 pub(crate) fn children<'a, 'i>(n: Node<'a, 'i>, name: &'static str) -> impl Iterator<Item = Node<'a, 'i>> {
     n.children().filter(move |c| c.is_element() && c.tag_name().name() == name)
 }
 
+#[cfg(test)]
 pub(crate) fn elements<'a, 'i>(n: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
     n.children().filter(|c| c.is_element())
 }
@@ -118,6 +125,7 @@ pub(crate) fn text<'a>(n: Node<'a, '_>) -> &'a str {
 }
 
 /// Text of the element at `path` below `n`.
+#[cfg(test)]
 pub(crate) fn path_text<'a>(n: Node<'a, '_>, path: &[&str]) -> Option<&'a str> {
     let mut cur = n;
     for p in path {
@@ -130,23 +138,28 @@ pub(crate) fn child_text<'a>(n: Node<'a, '_>, name: &str) -> Option<&'a str> {
     child(n, name).map(text)
 }
 
+#[cfg(test)]
 pub(crate) fn child_i64(n: Node<'_, '_>, name: &str) -> Option<i64> {
     child_text(n, name).and_then(|t| t.parse::<i64>().ok().or_else(|| t.parse::<f64>().ok().map(|f| f.round() as i64)))
 }
 
+#[cfg(test)]
 pub(crate) fn child_f64(n: Node<'_, '_>, name: &str) -> Option<f64> {
     child_text(n, name).and_then(|t| t.parse::<f64>().ok())
 }
 
+#[cfg(test)]
 pub(crate) fn child_bool(n: Node<'_, '_>, name: &str) -> Option<bool> {
     child_text(n, name).map(|t| t.eq_ignore_ascii_case("true") || t == "1")
 }
 
+#[cfg(test)]
 pub(crate) fn bool_str(b: bool) -> &'static str {
     if b { "TRUE" } else { "FALSE" }
 }
 
 /// Format an f64 compactly (no trailing zeros, no exponent for normal ranges).
+#[cfg(test)]
 pub(crate) fn num(v: f64) -> String {
     if v == v.round() && v.abs() < 1e15 {
         return format!("{}", v as i64);
@@ -158,6 +171,7 @@ pub(crate) fn num(v: f64) -> String {
     format!("{v}")
 }
 
+#[cfg(test)]
 pub(crate) fn parse(text: &str) -> Result<roxmltree::Document<'_>, String> {
     // FCP7 XML commonly carries a plain `<!DOCTYPE xmeml>` declaration, which
     // roxmltree accepts only with DTD parsing enabled. Internal subsets are not
@@ -179,6 +193,7 @@ pub(crate) fn parse(text: &str) -> Result<roxmltree::Document<'_>, String> {
 
 /// Whether a `<!DOCTYPE` declaration in `text` opens an internal subset (`[`) before its closing
 /// `>`. Linear in the text: each part of it is looked at once.
+#[cfg(test)]
 fn has_internal_subset(text: &str) -> bool {
     let mut at = 0;
     while let Some(off) = text[at..].find('<') {

@@ -1231,6 +1231,59 @@ impl Session {
         }
     }
 
+    /// Serialize recent steps using the same relative-media policy as the current document.
+    fn saved_history(&self, path: &str) -> filmcraft_format::SavedHistory {
+        use filmcraft_format::{MAX_HISTORY_BYTES, MAX_HISTORY_STEPS, SavedHistory, SavedHistoryStep};
+        let save_stack = |stack: &[(String, Arc<Project>, Option<String>)], budget: &mut usize, steps: &mut usize| {
+            let mut out = Vec::new();
+            for (label, snapshot, origin) in stack.iter().rev().take(MAX_HISTORY_STEPS) {
+                if *steps == 0 || *budget == 0 {
+                    break;
+                }
+                let stored = crate::doc_path::project_for_document(snapshot, Some(path), |p| self.media.follow(p));
+                let Ok(snapshot) = String::from_utf8(filmcraft_format::encode(&stored, false)) else {
+                    break;
+                };
+                let size = snapshot.len().saturating_add(label.len()).saturating_add(origin.as_ref().map_or(0, String::len));
+                if snapshot.is_empty() || size > *budget {
+                    break;
+                }
+                *budget -= size;
+                *steps -= 1;
+                out.push(SavedHistoryStep { label: label.clone(), origin: origin.clone(), snapshot });
+            }
+            out.reverse();
+            out
+        };
+        let (mut budget, mut steps) = (MAX_HISTORY_BYTES, MAX_HISTORY_STEPS);
+        // Every redo step is a user edit not currently in the document; keep those first.
+        let redo = save_stack(&self.history.redo, &mut budget, &mut steps);
+        let undo = save_stack(&self.history.undo, &mut budget, &mut steps);
+        SavedHistory { undo, redo }
+    }
+
+    /// Build only contiguous, valid history; a broken optional record must not block opening.
+    fn restore_saved_history(&mut self, path: &str, history: filmcraft_format::SavedHistory) {
+        let find = crate::doc_path::FindMedia::of(self);
+        let decode_stack = |stack: Vec<filmcraft_format::SavedHistoryStep>| {
+            let mut out = Vec::new();
+            for step in stack.into_iter().rev() {
+                let Ok(mut decoded) = filmcraft_format::decode(step.snapshot.as_bytes()) else {
+                    break;
+                };
+                crate::doc_path::absolutize(&mut decoded.project, Some(path), find);
+                self.media.add_stored(&decoded.project, Some(path));
+                out.push((step.label, Arc::new(decoded.project), step.origin));
+            }
+            out.reverse();
+            out
+        };
+        let undo = decode_stack(history.undo);
+        let redo = decode_stack(history.redo);
+        self.history.undo = undo;
+        self.history.redo = redo;
+    }
+
     pub fn undo(&mut self) -> Option<String> {
         let (label, prev, origin) = self.history.undo.pop()?;
         self.history.merge_key = None;

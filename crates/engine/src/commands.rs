@@ -1503,9 +1503,7 @@ pub(crate) fn place_item(s: &mut Session, placement: ItemPlacement<'_>) -> Resul
             // the picture's size at its display aspect, in sequence pixels
             let shown = filmcraft_project::conformed_size(src_size, src_par.unwrap_or(seq_par), seq_par);
             if is_media && shown != (f64::from(frame.0), f64::from(frame.1)) {
-                let oversize=shown.0>frame.0 as f64 || shown.1>frame.1 as f64;
-                let mode=if oversize && scaling=="none" {"setToFrameSize"} else {scaling.as_str()};
-                crate::settings::apply_media_scaling(&mut v, mode, frame, shown);
+                crate::settings::apply_media_scaling(&mut v, &scaling, frame, shown);
             }
             placements.push((vdest, v));
         }
@@ -5517,7 +5515,17 @@ fn write_project(s: &mut Session, path: &str, adopt: bool) -> Result<Value> {
     // media paths are stored relative to the file when they can be (#3067): the session's project
     // keeps its own paths
     let stored = crate::doc_path::project_for_document(&s.project, Some(path), |p| s.media.follow(p));
-    let bytes = filmcraft_format::encode_with_view(&stored, Some(&view), false);
+    let bytes = if adopt && (s.history.can_undo() || s.history.can_redo()) {
+        let history = s.saved_history(path);
+        let with_history = filmcraft_format::encode_with_history(&stored, &view, &history);
+        if with_history.is_empty() || with_history.len() as u64 > filmcraft_format::MAX_PROJECT_BYTES {
+            filmcraft_format::encode_with_view(&stored, Some(&view), false)
+        } else {
+            with_history
+        }
+    } else {
+        filmcraft_format::encode_with_view(&stored, Some(&view), false)
+    };
     let mut backup = None;
     if adopt && s.path.as_deref() == Some(path) && s.loaded_schema < filmcraft_format::SCHEMA_VERSION {
         let b = schema_backup_path(path, s.loaded_schema);
@@ -5591,6 +5599,9 @@ fn open_project(s: &mut Session, path: &str) -> Result<Value> {
     install_project(s, loaded.project, Some(path.to_string()), true);
     if let Some(view) = loaded.view {
         s.restore_project_view(view);
+    }
+    if let Some(history) = loaded.history {
+        s.restore_saved_history(path, history);
     }
     // the frontend shows the project's active sequence (with its own view, when one was restored)
     if let Some(seq) = s.state.active_sequence {

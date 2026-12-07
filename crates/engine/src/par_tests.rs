@@ -127,6 +127,7 @@ fn interpret_footage_pixel_aspect_wins_over_the_file_and_undoes() {
     assert_eq!(media(&s).interpret.color_space, None);
     s.execute("file.newSequenceFromClip", json!({"items": [item.0]})).unwrap();
     assert_eq!(s.active_sequence().unwrap().settings.par, (2, 1));
+    s.prefs.media.default_media_scaling = "none".into();
     // a 2:1 picture 144 wide shows 288 wide: wider than the 192-wide square frame at 100 %
     let clip = overwrite_into_square_hd(&mut s, item);
     assert_eq!(motion_scale(&s, clip), 100.0);

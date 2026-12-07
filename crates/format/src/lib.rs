@@ -53,6 +53,7 @@ pub mod atomic;
 pub mod autosave;
 
 use filmcraft_project::{Project, ProjectView};
+use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;
 
@@ -75,7 +76,28 @@ pub struct Loaded {
     /// What was open when the file was saved (sequence tabs and how each was shown), when the
     /// file records it and it can be read.
     pub view: Option<ProjectView>,
+    /// Optional saved undo and redo, separate from the current project and its schema.
+    pub history: Option<SavedHistory>,
 }
+
+/// History is a bounded, optional part of the view. Older versions can still open the project.
+pub const MAX_HISTORY_STEPS: usize = 100;
+pub const MAX_HISTORY_BYTES: usize = 16 << 20;
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct SavedHistory {
+    pub undo: Vec<SavedHistoryStep>,
+    pub redo: Vec<SavedHistoryStep>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SavedHistoryStep {
+    pub label: String,
+    pub origin: Option<String>,
+    /// Compact, versioned project JSON, validated only for restoration, not as the current edit.
+    pub snapshot: String,
+}
+
 
 impl Loaded {
     /// True when the file was written in an older schema and upgraded on load.
@@ -90,8 +112,23 @@ pub fn generator() -> String {
 }
 
 fn loaded(env: craft_fcproj_format::EnvelopeIn<Project>, schema_version: u32) -> Loaded {
-    let view = env.view.and_then(|v| serde_json::from_value(v).ok());
-    Loaded { project: env.project, schema_version, generator: env.generator, view }
+    let mut raw_view = env.view;
+    let history = raw_view
+        .as_mut()
+        .and_then(|v| v.as_object_mut()?.remove("edit_history_v1"))
+        .and_then(|v| serde_json::from_value::<SavedHistory>(v).ok())
+        .filter(|h| {
+            let mut steps = 0;
+            let mut bytes = 0usize;
+            h.undo.iter().chain(&h.redo).all(|s| {
+                steps += 1;
+                bytes = bytes.saturating_add(s.snapshot.len()).saturating_add(s.label.len())
+                    .saturating_add(s.origin.as_ref().map_or(0, String::len));
+                steps <= MAX_HISTORY_STEPS && bytes <= MAX_HISTORY_BYTES
+            })
+        });
+    let view = raw_view.and_then(|v| serde_json::from_value(v).ok());
+    Loaded { project: env.project, schema_version, generator: env.generator, view, history }
 }
 
 /// Serialize a project in the current schema. `pretty` = indented (human-diffable; used for the
@@ -105,6 +142,18 @@ pub fn encode(project: &Project, pretty: bool) -> Vec<u8> {
 /// than migrated when it cannot be read.
 pub fn encode_with_view(project: &Project, view: Option<&ProjectView>, pretty: bool) -> Vec<u8> {
     craft_fcproj_format::encode(project, view, generator(), pretty)
+}
+
+
+/// Write editor history as optional view metadata, atomically with the current project.
+pub fn encode_with_history(project: &Project, view: &ProjectView, history: &SavedHistory) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct ExtendedView<'a> {
+        #[serde(flatten)]
+        view: &'a ProjectView,
+        edit_history_v1: &'a SavedHistory,
+    }
+    craft_fcproj_format::encode(project, Some(&ExtendedView { view, edit_history_v1: history }), generator(), false)
 }
 
 /// Read a project file (any supported schema).

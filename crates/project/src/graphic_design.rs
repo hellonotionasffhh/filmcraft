@@ -485,6 +485,19 @@ pub fn roll_offset(r: &Roll, u: Tick, d: Tick, canvas: (u32, u32), content: [f64
     }
 }
 
+/// A responsive stack anchored to its first visible child. Child ids retain the chosen order
+/// when layers are reordered in the paint stack.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerStack {
+    pub vertical: bool,
+    pub gap: f64,
+    pub children: Vec<u64>,
+}
+
+pub const MAX_LAYER_STACKS: usize = 16;
+pub const MAX_STACK_CHILDREN: usize = 64;
+
 /// Graphic-level settings of a graphic clip (`TrackItem::graphic`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -503,6 +516,8 @@ pub struct GraphicMeta {
     /// The graphics template this graphic was made from, with its editable properties.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<crate::gtemplate::TemplateLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stacks: Vec<LayerStack>,
 }
 
 fn is_roll_off(r: &Roll) -> bool {

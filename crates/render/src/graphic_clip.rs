@@ -649,6 +649,42 @@ pub fn apply_pins(specs: &mut [LayerSpec], canvas: (u32, u32)) {
     }
 }
 
+/// Flow linked children around the first child, using current bounds after text/style edits.
+fn layout_stacks(specs: &mut [LayerSpec], stacks: &[filmcraft_project::graphic_design::LayerStack]) {
+    use filmcraft_project::graphic_design::{MAX_LAYER_STACKS, MAX_STACK_CHILDREN};
+    if stacks.is_empty() {
+        return;
+    }
+    let by_uid: std::collections::HashMap<_, _> = specs.iter().enumerate().filter(|(_, s)| s.uid != 0 && s.enabled)
+        .map(|(i, s)| (s.uid, i)).collect();
+    let mut placed = std::collections::HashSet::new();
+    for stack in stacks.iter().take(MAX_LAYER_STACKS) {
+        let (lo, hi, cross_lo, cross_hi) = if stack.vertical { (1, 3, 0, 2) } else { (0, 2, 1, 3) };
+        let gap = if stack.gap.is_finite() { stack.gap.clamp(0.0, 10_000.0) } else { 0.0 };
+        let mut origin = None;
+        for uid in stack.children.iter().take(MAX_STACK_CHILDREN) {
+            let Some(&i) = by_uid.get(uid) else { continue };
+            let Some(spec) = specs.get_mut(i) else { continue };
+            if spec.pin.is_some() || !placed.insert(i) {
+                continue;
+            }
+            let b = layer_bounds(spec);
+            if b.iter().any(|v| !v.is_finite()) {
+                continue;
+            }
+            let centre = (b[cross_lo] + b[cross_hi]) * 0.5;
+            if let Some((next, cross)) = origin {
+                let (along, perpendicular) = (next - b[lo], cross - centre);
+                let p = &mut spec.transform.position;
+                if stack.vertical { p.x += perpendicular; p.y += along; } else { p.x += along; p.y += perpendicular; }
+                origin = Some((next + b[hi] - b[lo] + gap, cross));
+            } else {
+                origin = Some((b[hi] + gap, centre));
+            }
+        }
+    }
+}
+
 /// Evaluated layers of a graphic clip's effect list at clip time `t`, in paint order, with pins
 /// resolved.
 pub fn graphic_specs(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> Vec<LayerSpec> {
@@ -701,6 +737,9 @@ pub fn item_layer_specs(item: &TrackItem, mt: Tick, canvas: (u32, u32)) -> Vec<(
             idx.push(i);
             specs.push(s);
         }
+    }
+    if let Some(meta) = item.graphic.as_deref() {
+        layout_stacks(&mut specs, &meta.stacks);
     }
     apply_pins(&mut specs, canvas);
     if let Some(meta) = item.graphic.as_deref() {
