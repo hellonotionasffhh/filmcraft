@@ -185,6 +185,10 @@ jobs:
             if ($file.Length -lt $bytes) { throw "Empty or truncated audio stem: $stem" }
           }
           "FILMCRAFT_STEM_BUNDLE=$bundle" >> $env:GITHUB_ENV
+          $threeSource = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/three-stems'
+          $threeBundle = Join-Path $env:RUNNER_TEMP 'FilmCraft Three Stem Engine'
+          & "$threeSource/build.ps1" -Source $threeSource -Output $threeBundle -CrtDirectory $crt.FullName
+          "FILMCRAFT_THREE_STEM_BUNDLE=$threeBundle" >> $env:GITHUB_ENV
       - name: Assemble and verify the Windows x64 portable ZIP
         if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
         shell: pwsh
@@ -211,6 +215,13 @@ jobs:
           } finally {
             $archive.Dispose()
           }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'FilmCraft packaged offline smoke'
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $unpacked
+          $app = @(Get-ChildItem -LiteralPath $unpacked -Directory)
+          if ($app.Count -ne 1) { throw 'Expected one root folder in the portable ZIP' }
+          $threeBundle = Join-Path $app[0].FullName 'Three Stem Engine'
+          python packaging/windows/three-stems/smoke.py "$threeBundle"
+          if ($LASTEXITCODE -ne 0) { throw 'Three-stem smoke test failed in the actual portable ZIP' }
           Get-FileHash $zip[0].FullName -Algorithm SHA256
       - name: Exercise editing controls in the Windows UI harness
         shell: pwsh

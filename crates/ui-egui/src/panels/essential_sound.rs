@@ -86,7 +86,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-reference-loudness"),true));
         }
     });
-    if quick.add_enabled(items.len()==1,egui::Button::new("Separate vocals / background")).on_hover_text("Offline Demucs model. Creates two WAV files, preserving the original clip.").clicked(){
+    if quick.add_enabled(items.len()==1,egui::Button::new("Separate audio…")).on_hover_text("Create separate WAV tracks offline without changing the original clip.").clicked(){
         ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-stem-dialog"),true));
     }
     let body = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 85.0), rect.max);
@@ -710,13 +710,25 @@ fn stem_dialog(app:&mut FilmcraftApp,ctx:&egui::Context){
     let id=egui::Id::unique("personal-stem-dialog");
     let mut open=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
     if !open{return;}
-    let mut apply=false;
-    egui::Window::new("Separate vocals and background").id(id.with("window")).open(&mut open).show(ctx,|ui|{
-        ui.label("Creates separate Vocals and Music and sound effects WAV files from the selected clip.");
-        ui.label("Processing is offline, in a separate process with two CPU threads. Results are estimates; some vocals or effects can leak between stems.");
-        if !filmcraft_engine::stems::available(){ui.label("Offline Stem Engine is missing. Use the complete portable package.");}
-        apply=ui.add_enabled(filmcraft_engine::stems::available(),egui::Button::new("Separate audio")).clicked();
+    let mut mode = None;
+    egui::Window::new("Separate Audio").id(id.with("window")).open(&mut open).show(ctx, |ui| {
+        ui.label("Creates WAV tracks from the selected clip and adds them to your project.");
+        ui.label("Runs offline. Results are estimates; sounds can leak between tracks.");
+        let two = filmcraft_engine::stems::available();
+        let three = filmcraft_engine::stems::three_way_available();
+        if !two && !three { ui.label("Offline separation files are missing. Use the complete portable package."); }
+        if ui.add_enabled(two, egui::Button::new("Vocals + combined background")).clicked() {
+            mode = Some("vocals_background");
+        }
+        if three && ui.button("Dialogue + Music + Sound Effects").clicked() {
+            mode = Some("dialogue_music_effects");
+        }
     });
-    if apply{match app.session.execute("audio.separateStems",json!({})){Ok(_)=>open=false,Err(e)=>app.ui.status=e.to_string()}}
+    if let Some(mode) = mode {
+        match app.session.execute("audio.separateStems",json!({"mode": mode})) {
+            Ok(_) => open = false,
+            Err(e) => app.ui.status = e.to_string(),
+        }
+    }
     ctx.data_mut(|d|d.insert_temp(id,open));
 }
