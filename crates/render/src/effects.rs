@@ -880,6 +880,73 @@ pub(crate) fn unsharp_boxes(img: &mut Image, rx: &[u32], ry: &[u32], amount: f32
 /// Average of `steps` edge-clamped bilinear taps along (dx, dy), centred on each pixel (no-op
 /// below 2 steps).
 pub(crate) fn directional_taps(img: &mut Image, dx: f32, dy: f32, steps: usize) {
+    if steps < 2 || img.w == 0 || img.h == 0 {
+        return;
+    }
+    let (w, h) = (img.w, img.h);
+    // Bound the coordinate cache on unusually wide frames.
+    if w.saturating_mul(steps) > 262_144 {
+        directional_taps_reference(img, dx, dy, steps);
+        return;
+    }
+    let src = img.clone();
+    let offsets: Vec<_> = (0..steps)
+        .map(|s| {
+            let t = s as f32 / (steps - 1) as f32 - 0.5;
+            (dx * t, dy * t)
+        })
+        .collect();
+    let coordinate = |i: usize, d: f32, n: usize| {
+        let f = (i as f32 + 0.5 + d - 0.5).clamp(0.0, n as f32 - 1.0);
+        let i0 = f.floor() as usize;
+        (i0 * 4, (i0 + 1).min(n - 1) * 4, f - i0 as f32)
+    };
+    // Keep the exact bilinear coordinates and sum order from the reference, but
+    // compute the horizontal coordinates once per column and vertical ones once per row.
+    let xs: Vec<_> = (0..w).flat_map(|x| offsets.iter().map(move |&(ox, _)| coordinate(x, ox, w))).collect();
+    img.px.par_chunks_mut(w * 4).enumerate().for_each_init(Vec::new, |ys, (y, row)| {
+        ys.clear();
+        ys.extend(offsets.iter().map(|&(_, dy)| {
+            let (a, b, weight) = coordinate(y, dy, h);
+            (a * w, b * w, weight)
+        }));
+        for (out, taps) in row.chunks_exact_mut(4).zip(xs.chunks_exact(steps)) {
+            let mut sum = [0.0; 4];
+            for (&(x0, x1, tx), &(y0, y1, ty)) in taps.iter().zip(ys.iter()) {
+                let a = &src.px[y0 + x0..][..4];
+                let b = &src.px[y0 + x1..][..4];
+                let c = &src.px[y1 + x0..][..4];
+                let d = &src.px[y1 + x1..][..4];
+                for k in 0..4 {
+                    let top = a[k] + (b[k] - a[k]) * tx;
+                    let bot = c[k] + (d[k] - c[k]) * tx;
+                    sum[k] += top + (bot - top) * ty;
+                }
+            }
+            for k in 0..4 {
+                out[k] = sum[k] / steps as f32;
+            }
+        }
+    });
+}
+
+#[test]
+fn cached_directional_blur_matches_every_reference_channel() {
+    for (w, h, dx, dy, steps) in
+        [(127, 73, 24.0, 11.5, 25), (58, 27, -14.67, -27.0, 32), (233, 42, 0.0, -4.333, 5), (1, 39, -2.0, 3.3, 4), (127, 1, 2.0, -3.3, 4)]
+    {
+        let mut expected = Image::new(w, h);
+        for (i, value) in expected.px.iter_mut().enumerate() {
+            *value = (i.wrapping_mul(7919) % 993) as f32 / 993.0;
+        }
+        let mut optimized = expected.clone();
+        directional_taps_reference(&mut expected, dx, dy, steps);
+        directional_taps(&mut optimized, dx, dy, steps);
+        assert!(optimized.px.iter().zip(expected.px).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+fn directional_taps_reference(img: &mut Image, dx: f32, dy: f32, steps: usize) {
     if steps < 2 {
         return;
     }
