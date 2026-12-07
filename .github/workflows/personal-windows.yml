@@ -1,0 +1,84 @@
+name: Personal FilmCraft Windows
+on:
+  push:
+    branches: [personal-editor]
+    paths:
+      - '.github/workflows/personal-windows.yml'
+      - 'apps/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'packaging/windows/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: personal-windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+      CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+      CRAFT_FONTS_REQUIRED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: personal-whisper-windows-x64
+      - name: Build native FilmCraft with offline Whisper and existing neural voices
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+          FILMCRAFT_REQUIRE_WINRES: '1'
+          FILMCRAFT_BUILD_CHANNEL: stable
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p filmcraft -p filmcraft-cli --features filmcraft/whisper,filmcraft-cli/whisper,filmcraft/neural-voices
+          if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
+          $cli = './target/x86_64-pc-windows-msvc/release/filmcraft-cli.exe'
+          & $cli --version
+          if ($LASTEXITCODE -ne 0) { throw 'CLI startup failed' }
+          & $cli describe transcript.generate
+          if ($LASTEXITCODE -ne 0) { throw 'Transcript command missing' }
+          & $cli describe transcript.removePauses
+          if ($LASTEXITCODE -ne 0) { throw 'Pause removal command missing' }
+      - name: Upload native executables before MSI packaging
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: FilmCraft-Whisper-Windows-x64-executables
+          path: |
+            target/x86_64-pc-windows-msvc/release/filmcraft.exe
+            target/x86_64-pc-windows-msvc/release/filmcraft-cli.exe
+            NOTICE
+            LICENSE*
+          if-no-files-found: error
+      - uses: storytold/craft-common-actions/actions/install-wix@main
+        with:
+          wix-version: '5.0.2'
+      - name: Create original Windows MSI and portable package
+        shell: pwsh
+        run: ./packaging/windows/package.ps1 -Arch x64 -SkipBuild
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: FilmCraft-Whisper-Windows-x64
+          path: dist/release/*
+          if-no-files-found: error
