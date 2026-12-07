@@ -664,6 +664,21 @@ pub fn workspace(name: &str) -> Layout {
     Layout::new(Some(workspace_root(name)), Vec::new())
 }
 
+/// Focused timeline workspace: full-height timeline on the left, video and tools on the right.
+pub fn timeline_focus_workspace() -> Layout {
+    use PanelKind::*;
+    use SplitSize::Ratio;
+    Layout::new(Some(hsplit(
+        Ratio(0.64),
+        hsplit(SplitSize::FixedFirst(TOOLS_WIDTH), tabs(&[Tools], 0),
+            hsplit(SplitSize::FixedSecond(METERS_WIDTH), tabs(&[Timeline], 0), tabs(&[AudioMeters], 0))),
+        vsplit(Ratio(0.53), tabs(&[Program], 0),
+            tabs(&[Project, MediaBrowser, Effects, Properties, Text, EffectControls, EssentialGraphics,
+                EssentialSound, LumetriColor, Source, AudioClipMixer, History, Markers, Info,
+                Metadata, Libraries, AudioTrackMixer, TextToSpeech, LumetriScopes], 0)),
+    )), Vec::new())
+}
+
 fn workspace_root(name: &str) -> Node<PanelKind> {
     use PanelKind::*;
     use SplitSize::Ratio;

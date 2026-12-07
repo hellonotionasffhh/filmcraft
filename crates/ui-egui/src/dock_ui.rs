@@ -495,6 +495,9 @@ impl FilmcraftApp {
         if let Some(error) = output.error {
             self.ui.status = error.error.to_string();
         }
+        if let Some(panel) = ctx.data_mut(|d| d.remove_temp::<PanelKind>(egui::Id::unique("personal-panel-expand"))) {
+            panels::keyboard::toggle_maximize(self, panel);
+        }
         for event in output.events {
             match event {
                 DockEvent::ToggleMaximize { panel, .. } => {
@@ -725,7 +728,8 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
         crate::framework::app_style(ui);
         let t = self.tokens;
         let sequences = active == PanelKind::Timeline && !self.seqs.open.is_empty();
-        let width = if sequences { (self.seq_width + MENU_W).min(ui.available_width() * 2.0 / 3.0).max(MENU_W) } else { MENU_W };
+        let extra = 22.0;
+        let width = if sequences { (self.seq_width + MENU_W + extra).min(ui.available_width() * 2.0 / 3.0).max(MENU_W + extra) } else { MENU_W + extra };
         let (header, _) = ui.allocate_exact_size(vec2(width, t.tab_h), Sense::hover());
         // A sizing pass only measures the header: its widgets and their elements are the shown pass's.
         if ui.is_sizing_pass() {
@@ -739,8 +743,27 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
             self.pressed = Some(active);
         }
         let menu = Rect::from_min_max(egui::pos2((header.max.x - MENU_W).max(header.min.x), header.min.y), header.max);
+        let expand = Rect::from_min_max(egui::pos2(menu.min.x - extra, header.min.y), egui::pos2(menu.min.x, header.max.y));
+        let er = ui.interact(expand, egui::Id::unique(("panel-expand", active.id())), Sense::click());
+        let restored = self.app.ui.keys.maximized.is_some() || self.app.ui.keys.timeline_focus_restore.is_some();
+        let c = expand.center();
+        let col = if er.hovered() { t.tab_text_active } else { t.tab_text };
+        let stroke = egui::Stroke::new(1.2, col);
+        let a = if restored { -1.0 } else { 1.0 };
+        for sign in [-1.0_f32, 1.0] {
+            let q = c + vec2(sign * 6.0, -sign * 6.0);
+            let tip = c + (q-c)*a;
+            ui.painter().line_segment([c + (q-c)*0.3*a, tip], stroke);
+            ui.painter().line_segment([tip, tip + vec2(-sign*4.0*a, 0.0)], stroke);
+            ui.painter().line_segment([tip, tip + vec2(0.0, sign*4.0*a)], stroke);
+        }
+        self.app.auto.add_response(&format!("panel.expand.{}", active.id()), &er, "Expand or restore panel");
+        if er.on_hover_text("Expand / restore").clicked() {
+            // Use the same deferred panel action path as the dock's own maximize menu.
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("personal-panel-expand"), active));
+        }
         if sequences {
-            let strip = Rect::from_min_max(header.min, egui::pos2(menu.min.x, header.max.y));
+            let strip = Rect::from_min_max(header.min, egui::pos2(expand.min.x, header.max.y));
             let actions = dock::sequence_tabs(ui, strip, &self.seqs, &t, &mut self.app.auto);
             if actions.iter().any(|a| matches!(a, SeqAction::Menu(..))) {
                 self.seq_menu_viewport = ui.ctx().viewport_id();

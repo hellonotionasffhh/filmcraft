@@ -275,6 +275,12 @@ fn apply_key_event(
             app.suspend_ime_input(ui.ctx());
             return EventFlow::Skip;
         }
+        egui::Key::Enter if modifiers.command => {
+            state.stop = true;
+            state.custom_mutations = false;
+            app.suspend_ime_input(ui.ctx());
+            return EventFlow::Skip;
+        }
         egui::Key::Enter => {
             state.delete_selection();
             let at = state.ed.caret;
@@ -564,6 +570,7 @@ pub(super) fn text_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, v: &LayerView
     app.ui.gfx_edit = Some(state.ed);
     if state.stop {
         end_edit(app, ui);
+        app.ui.tool = crate::state::Tool::Selection;
     }
 }
 

@@ -31,6 +31,22 @@ fn new_text_action(app: &FilmcraftApp, pic: Rect, frame: (u32, u32), at: Pos2, c
     ("graphics.newText#edit".into(), prm)
 }
 
+fn rotation_handle(v: &LayerView) -> Pos2 {
+    let q = v.quad();
+    let top = q[0] + (q[1]-q[0])*0.5;
+    let center = q[0] + (q[2]-q[0])*0.5;
+    let outward = (top-center).normalized();
+    top + outward*17.0
+}
+fn rotation_delta(v: &LayerView, start: Pos2, cur: Pos2, snap: bool) -> f64 {
+    let a = anchor_screen(v);
+    let from = start-a;
+    let to = cur-a;
+    let angle = (to.y.atan2(to.x)-from.y.atan2(from.x)).to_degrees() as f64;
+    let raw = (angle + 180.0).rem_euclid(360.0)-180.0;
+    if snap { (raw/15.0).round()*15.0 } else { raw }
+}
+
 pub(crate) const TEXT_EDIT_ID: &str = "gfx-text-edit";
 
 /// End text editing: type the marked text still being composed, clear `gfx_edit`, invalidate any
@@ -124,6 +140,7 @@ pub fn monitor_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect, fra
             None => end_edit(app, ui),
         }
     }
+    let tool = app.ui.tool;
     let editing = app.ui.gfx_edit.clone();
     let edit_view = editing.as_ref().and_then(|e| views.iter().find(|v| v.clip.0 == e.clip && v.layer == e.layer));
 
@@ -191,6 +208,12 @@ fn draw_boxes(
                     painter.circle_stroke(*c, 3.0, Stroke::new(1.0, accent));
                     app.auto.add(&format!("program.layer.{}.{}.corner.{n}", v.clip.0, v.layer), Rect::from_center_size(*c, vec2(12.0, 12.0)), "corner radius");
                 }
+                let rot = rotation_handle(v);
+                let top = q[0] + (q[1]-q[0])*0.5;
+                painter.line_segment([top, rot], Stroke::new(1.0, accent));
+                painter.circle_filled(rot, 3.5, Color32::WHITE);
+                painter.circle_stroke(rot, 3.5, Stroke::new(1.0, accent));
+                app.auto.add(&format!("program.layer.{}.{}.rotation", v.clip.0, v.layer), Rect::from_center_size(rot, vec2(14.0, 14.0)), "Rotate");
                 // anchor point
                 let a = anchor_screen(v);
                 painter.circle_stroke(a, 4.0, Stroke::new(1.0, accent));
@@ -267,6 +290,12 @@ fn press(
         let shift = ui.input(|i| i.modifiers.shift);
         let in_edit = edit_view.is_some_and(|v| v.hit(p));
         *drag = None;
+        if editing.is_some() && !in_edit && matches!(tool, Tool::Type | Tool::VerticalType) {
+            end_edit(app, ui);
+            app.ui.tool = Tool::Selection;
+            ui.data_mut(|d| d.remove::<DragState>(drag_id));
+            return;
+        }
         if in_edit {
             if let (Some(v), Some(mut ed)) = (edit_view, editing.clone())
                 && let Some(tp) = text_of(&v.spec)
@@ -294,7 +323,9 @@ fn press(
                     let handle = selected().find_map(|v| handle_points(&v.quad()).iter().position(|c| (*c - p).length() <= 7.0).map(|n| (v.clip, v.layer, n)));
                     let corner = selected()
                         .find_map(|v| corner_handles(v).and_then(|(_, pts)| pts.iter().position(|c| (*c - p).length() <= 6.0)).map(|n| (v.clip, v.layer, n)));
-                    if let Some(v) = anchor {
+                    if let Some(v) = selected().find(|v| tool == Tool::Selection && (rotation_handle(v)-p).length() <= 8.0) {
+                        *drag = Some(DragState { kind: DragKind::Rotate, clip: v.clip, layer: v.layer, start: p });
+                    } else if let Some(v) = anchor {
                         *drag = Some(DragState { kind: DragKind::Anchor, clip: v.clip, layer: v.layer, start: p });
                     } else if let Some((c, l, n)) = handle {
                         *drag = Some(DragState { kind: DragKind::Handle(n), clip: c, layer: l, start: p });
@@ -404,6 +435,18 @@ fn drag_step(
                     painter.add(egui::Shape::closed_line(h.quad(v).to_vec(), Stroke::new(1.0, Color32::WHITE)));
                 }
             }
+            DragKind::Rotate => {
+                if let Some(v) = v {
+                    let a = anchor_screen(v);
+                    let rad = rotation_delta(v, d.start, cur, ui.input(|i| i.modifiers.shift)).to_radians() as f32;
+                    let (sin, cos) = rad.sin_cos();
+                    let points = v.quad().iter().map(|p| {
+                        let q = *p-a;
+                        a + vec2(q.x*cos-q.y*sin, q.x*sin+q.y*cos)
+                    }).collect();
+                    painter.add(egui::Shape::closed_line(points, Stroke::new(1.0, Color32::WHITE)));
+                }
+            }
             DragKind::Anchor => {
                 if let Some(v) = v {
                     let a = anchor_screen(v) + (cur - d.start);
@@ -482,6 +525,12 @@ fn drag_step(
                     if let Some(v) = v {
                         let props = HandleDrag::new(v, n, d.start, cur, ui.input(|i| i.modifiers.shift)).props(v);
                         actions.push(("graphics.set".into(), json!({"clip": v.clip.0, "layer": v.layer, "props": props})));
+                    }
+                }
+                DragKind::Rotate if moved => {
+                    if let Some(v) = v {
+                        let delta = rotation_delta(v, d.start, cur, ui.input(|i| i.modifiers.shift));
+                        actions.push(("graphics.set".into(), json!({"clip":v.clip.0,"layer":v.layer,"props":{"rotation":v.spec.transform.rotation + delta}})));
                     }
                 }
                 DragKind::Anchor if moved => {
@@ -575,6 +624,10 @@ fn click(
                     }
                     app.ui.gfx_edit = Some(ed);
                 }
+            }
+            Tool::Type | Tool::VerticalType if editing.is_some() => {
+                end_edit(app, ui);
+                app.ui.tool = Tool::Selection;
             }
             Tool::Type | Tool::VerticalType => {
                 if let Some(v) = views.iter().find(|v| v.is_text() && v.hit(p)) {

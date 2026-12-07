@@ -9,6 +9,7 @@ pub(super) enum DragKind {
     Handle(usize),
     /// The layer's anchor point: it moves, the layer stays where it is.
     Anchor,
+    Rotate,
     /// Corner-radius handle `n` of a rectangle (see [`corner_handles`]).
     Corner(usize),
     NewShape,

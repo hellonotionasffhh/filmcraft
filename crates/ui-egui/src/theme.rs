@@ -154,23 +154,23 @@ impl Tokens {
         // Measured from Premiere 26 "Darkest" (plan/premiere/02-ui-ux.md §1).
         let dark = Tokens {
             kind,
-            app_bg: Color32::from_rgb(0, 0, 0),
-            header_bg: Color32::from_rgb(0x1d, 0x1d, 0x1d),
-            panel_bg: Color32::from_rgb(0x1d, 0x1d, 0x1d),
-            tab_bg: Color32::from_rgb(0x1d, 0x1d, 0x1d),
+            app_bg: Color32::from_rgb(25, 25, 27),
+            header_bg: Color32::from_rgb(36, 36, 38),
+            panel_bg: Color32::from_rgb(36, 36, 38),
+            tab_bg: Color32::from_rgb(36, 36, 38),
             tab_text: Color32::from_rgb(0xb0, 0xb0, 0xb0),
             tab_text_active: Color32::from_rgb(0xd1, 0xd1, 0xd1),
             focus: Color32::from_rgb(0x57, 0x94, 0xec),
             accent: Color32::from_rgb(0x2f, 0x6b, 0xdf),
             accent_hover: Color32::from_rgb(0x3f, 0x7c, 0xe8),
-            text: Color32::from_rgb(0xd1, 0xd1, 0xd1),
+            text: Color32::from_rgb(234, 234, 237),
             text_dim: Color32::from_rgb(0xb0, 0xb0, 0xb0),
             text_faint: Color32::from_rgb(0x6e, 0x6e, 0x6e),
             icon: Color32::from_rgb(0xb0, 0xb0, 0xb0),
             icon_active: Color32::from_rgb(0xd1, 0xd1, 0xd1),
             hover: Color32::from_rgb(0x2c, 0x2c, 0x2c),
             pressed: Color32::from_rgb(0x4b, 0x4b, 0x4b),
-            field_bg: Color32::from_rgb(0x0e, 0x0e, 0x0e),
+            field_bg: Color32::from_rgb(48, 48, 51),
             field_border: Color32::from_rgb(0x30, 0x30, 0x30),
             separator: Color32::from_rgb(0x30, 0x30, 0x30),
             row_alt: Color32::from_rgb(0x21, 0x21, 0x21),
@@ -236,8 +236,8 @@ impl Tokens {
             monitor_bg: Color32::from_rgb(0x1d, 0x1d, 0x1d),
             timecode: Color32::from_rgb(0x40, 0x96, 0xf3),
             danger: Color32::from_rgb(0xdc, 0x51, 0x3d),
-            radius: 0.0,
-            radius_sm: 4.0,
+            radius: 6.0,
+            radius_sm: 5.0,
             gap: 4.0,
             tab_h: 32.0,
         };
@@ -260,10 +260,10 @@ impl Tokens {
                 ..dark
             },
             ThemeKind::Light => Tokens {
-                app_bg: Color32::from_rgb(180, 180, 180),
-                header_bg: Color32::from_rgb(214, 214, 214),
-                panel_bg: Color32::from_rgb(232, 232, 232),
-                tab_bg: Color32::from_rgb(232, 232, 232),
+                app_bg: Color32::from_rgb(230, 230, 234),
+                header_bg: Color32::from_rgb(243, 243, 245),
+                panel_bg: Color32::from_rgb(248, 248, 250),
+                tab_bg: Color32::from_rgb(248, 248, 250),
                 tab_text: Color32::from_rgb(90, 90, 90),
                 tab_text_active: Color32::from_rgb(20, 20, 20),
                 text: Color32::from_rgb(34, 34, 34),
@@ -273,7 +273,7 @@ impl Tokens {
                 hover: Color32::from_rgb(210, 210, 210),
                 pressed: Color32::from_rgb(196, 196, 196),
                 field_bg: Color32::from_rgb(250, 250, 250),
-                field_border: Color32::from_rgb(170, 170, 170),
+                field_border: Color32::from_rgb(218, 218, 223),
                 separator: Color32::from_rgb(200, 200, 200),
                 row_alt: Color32::from_rgb(224, 224, 224),
                 row_selected: Color32::from_rgb(170, 200, 240),
@@ -544,7 +544,7 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
     v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     v.hyperlink_color = t.accent;
     v.window_stroke = Stroke::new(1.0, t.field_border);
-    v.window_corner_radius = egui::CornerRadius::same(6);
+    v.window_corner_radius = egui::CornerRadius::same(8);
     v.menu_corner_radius = egui::CornerRadius::same(6);
     v.popup_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(140) };
     v.window_shadow = v.popup_shadow;

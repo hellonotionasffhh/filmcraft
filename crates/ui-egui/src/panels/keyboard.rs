@@ -38,6 +38,8 @@ use filmcraft_engine::project_panel::ViewMode;
 pub struct KeysState {
     /// The maximized frame (Maximize or Restore Frame); None = the normal layout.
     pub maximized: Option<PanelKind>,
+    /// Original dock tree to restore after the manual timeline focus layout.
+    pub timeline_focus_restore: Option<crate::dock::Layout>,
     /// Track heights before Expand / Minimize All Tracks (pressing again restores them).
     pub saved_heights: Option<[f32; 2]>,
     /// Icon view columns in the last frame (Move Selection Up / Down step).
@@ -46,7 +48,7 @@ pub struct KeysState {
 
 impl Default for KeysState {
     fn default() -> Self {
-        Self { maximized: None, saved_heights: None, icon_columns: 1 }
+        Self { maximized: None, timeline_focus_restore: None, saved_heights: None, icon_columns: 1 }
     }
 }
 
@@ -261,6 +263,18 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
 /// floated counts as restored.
 pub(crate) fn toggle_maximize(app: &mut FilmcraftApp, p: PanelKind) -> Value {
     use crate::dock::LayoutExt as _;
+    if let Some(previous) = app.ui.keys.timeline_focus_restore.take() {
+        app.ui.dock = previous;
+        app.ui.keys.maximized = None;
+        app.ui.focused = PanelKind::Timeline;
+        return json!({"timelineFocus": false});
+    }
+    if p == PanelKind::Timeline && app.ui.keys.maximized.is_none() && app.ui.dock.is_docked(p) {
+        app.ui.keys.timeline_focus_restore = Some(app.ui.dock.clone());
+        app.ui.dock = crate::dock::timeline_focus_workspace();
+        app.ui.focused = p;
+        return json!({"timelineFocus": true});
+    }
     let current = app.ui.keys.maximized.filter(|q| app.ui.dock.is_docked(*q));
     app.ui.keys.maximized = if current.is_some() || !app.ui.dock.is_docked(p) { None } else { Some(p) };
     if let Some(p) = app.ui.keys.maximized {
