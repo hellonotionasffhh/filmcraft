@@ -172,10 +172,7 @@ fn point_text_handles_scale_it_about_its_anchor() {
     let before = d.layer(clip);
     assert_eq!(before["textType"], "point");
     let (anchor, tl, br) = (d.at(&pre, "anchor"), d.handle(&pre, 0), d.handle(&pre, 2));
-    assert!(
-        (anchor.0 - tl.0).abs() < 1.5 && anchor.1 > tl.1 && anchor.1 < br.1,
-        "the anchor is on the first baseline's left end: {anchor:?} in {tl:?}..{br:?}"
-    );
+    assert!(near(anchor, ((tl.0 + br.0) / 2.0, (tl.1 + br.1) / 2.0)), "new text has a centered pivot");
 
     // a corner dragged down: the text grows, both axes alike, and the anchor does not move
     d.drag_handle(&pre, 2, 0.0, 40.0);
@@ -200,14 +197,15 @@ fn point_text_handles_scale_it_about_its_anchor() {
     d.drag_handle(&pre, 2, 80.0, 0.0);
     assert!((num(&d.layer(clip)["scale"]) / 100.0 - f).abs() < 0.01);
 
-    // an edge handle scales the whole text too: the right edge follows the pointer, since it is
-    // further than 60 points from the anchor
+    // An edge handle scales the whole text too. Check the damped reach near the pivot.
     let (right, top) = (d.handle(&pre, 5), d.handle(&pre, 4));
     d.drag_handle(&pre, 5, 50.0, 0.0);
     let l = d.layer(clip);
     assert_eq!(l["scale"], l["scaleWidth"], "still uniform");
     let (right2, top2) = (d.handle(&pre, 5), d.handle(&pre, 4));
-    assert!((right2.0 - right.0 - 50.0).abs() < 2.0, "right edge follows the pointer: {right:?} -> {right2:?}");
+    let radius = right.0 - anchor.0;
+    let reach = radius + if radius < 60.0 { 60.0 } else { 0.0 };
+    assert!((right2.0 - right.0 - 50.0 * radius / reach).abs() < 2.0, "the right edge scales about the centered pivot");
     assert!(top2.1 < top.1 - 2.0, "and the text got taller with it: {top:?} -> {top2:?}");
     assert!(near(d.at(&pre, "anchor"), anchor));
 
@@ -250,7 +248,7 @@ fn paragraph_text_handles_resize_the_box_and_the_text_reflows() {
     assert_eq!(before["textType"], "paragraph");
     assert_eq!(before["overflow"], false, "{before}");
     let (anchor, tl, br) = (d.at(&pre, "anchor"), d.handle(&pre, 0), d.handle(&pre, 2));
-    assert!(near(anchor, tl), "the anchor is on the box's top-left corner: {anchor:?} vs {tl:?}");
+    assert!(near(anchor, ((tl.0 + br.0) / 2.0, (tl.1 + br.1) / 2.0)), "the box starts with a centered pivot");
     let k = (br.0 - tl.0) / 700.0; // screen points per canvas pixel
 
     // bottom-right corner: it follows the pointer on both axes, the top-left stays, nothing scales
@@ -275,7 +273,7 @@ fn paragraph_text_handles_resize_the_box_and_the_text_reflows() {
     assert_eq!(d.layer(clip)["overflow"], false);
 
     // the left edge: it follows the pointer, the right edge stays; the anchor stays on its spot
-    // of the picture (now outside the box) and the position is untouched
+    // of the picture and the position is untouched
     let (right, left) = (d.handle(&pre, 5), d.handle(&pre, 7));
     d.drag_handle(&pre, 7, 60.0 * k, 0.0);
     let moved = d.layer(clip);
@@ -283,7 +281,8 @@ fn paragraph_text_handles_resize_the_box_and_the_text_reflows() {
     assert!(near(d.handle(&pre, 7), (left.0 + 60.0 * k, left.1)));
     assert!(near(d.at(&pre, "anchor"), anchor), "the anchor stays put");
     assert_eq!(moved["position"], before["position"]);
-    assert!((num(&moved["anchor"][0]) + 60.0).abs() < 1.0 && num(&moved["anchor"][1]).abs() < 1e-6, "{}", moved["anchor"]);
+    assert!((num(&moved["anchor"][0]) - num(&before["anchor"][0]) + 60.0).abs() < 1.0, "{}", moved["anchor"]);
+    assert_eq!(moved["anchor"][1], before["anchor"][1]);
     assert!((num(&moved["box"][0]) - 570.0).abs() < 1.0, "{}", moved["box"]);
     d.shot("paragraph-text-left-edge-moved");
 
@@ -321,8 +320,13 @@ fn type_tool_drag_makes_paragraph_text_and_a_click_point_text() {
     let edit = d.rect("program.textEdit");
     assert!((edit[2] - (b.0 - a.0)).abs() < 3.0, "{edit:?}");
 
-    // a click makes point text, in the same graphic
+    // Escape returns to Selection. Switch back to Type and click to create point text
+    // in the same graphic, without drawing another box.
     d.ok("ui.key", json!({"key": "Escape"}));
+    d.frames(2);
+    assert!(matches!(d.harness.state().ui.tool, filmcraft_ui_egui::state::Tool::Selection));
+    d.ok("ui.set", json!({"tool": "Type"}));
+    d.frames(2);
     let c = at(0.3, 0.2);
     d.ok("ui.click", json!({"x": c.0, "y": c.1}));
     d.ok("ui.type", json!({"text": "Title"}));
@@ -494,7 +498,7 @@ fn ime_delete_surrounding_keeps_selection_direction_and_unicode() {
 #[test]
 fn ime_owner_is_stable_across_edits_and_resets_on_refocus() {
     let mut d = Driver::new();
-    d.start_point_text();
+    let clip = d.start_point_text();
     d.ok("ui.type", json!({"text": "Title"}));
     d.frames(3);
     let first = d.ime().expect("text editing has an IME context");
@@ -510,8 +514,11 @@ fn ime_owner_is_stable_across_edits_and_resets_on_refocus() {
     d.frames(2);
     assert!(d.ime().is_none(), "an unfocused, closed editor publishes no descriptor");
 
-    let pic = d.rect("program.picture");
-    d.ok("ui.click", json!({"x": pic[0] + pic[2] * 0.3, "y": pic[1] + pic[3] * 0.2}));
+    d.ok("ui.set", json!({"tool": "Type"}));
+    d.frames(2);
+    let id = format!("program.layer.{clip}.0");
+    let r = d.rect(&id);
+    d.ok("ui.click", json!({"x": r[0] + r[2] / 2.0, "y": r[1] + r[3] / 2.0}));
     d.frames(3);
     let reopened = d.ime().expect("the reopened editor publishes again");
     assert_eq!(reopened.owner, owner, "the sequence/clip/component owner is stable");
@@ -1675,7 +1682,7 @@ fn text_properties_switches_between_point_and_paragraph_text() {
     let mut d = Driver::new();
     d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
     let (clip, pre) = d.paragraph_text();
-    let tl = d.handle(&pre, 0);
+    let pivot = d.at(&pre, "anchor");
     d.ok("ui.click", json!({"id": "graphics.textProperties"}));
     d.frames(3);
     d.ok("ui.click", json!({"id": "graphics.textProperties.type"}));
@@ -1690,7 +1697,7 @@ fn text_properties_switches_between_point_and_paragraph_text() {
     let l = d.layer(clip);
     assert_eq!(l["textType"], "point");
     assert!(l["text"].as_str().unwrap().contains('\n'), "the wrapped lines are real lines now: {}", l["text"]);
-    assert!(near(d.at(&pre, "anchor"), tl), "the anchor stays where the box's corner was");
+    assert!(near(d.at(&pre, "anchor"), pivot), "conversion preserves the existing pivot location");
     assert!(d.ok("ui.elements", json!({"prefix": "graphics.textProperties.ok"})).as_array().unwrap().is_empty(), "the dialog closed");
     // its handles scale it now
     d.drag_handle(&pre, 2, 0.0, 40.0);
@@ -1897,7 +1904,13 @@ fn a_hidden_layer_has_no_box_and_cannot_be_clicked() {
         let v = d.ok("ui.elements", json!({"prefix": layer}));
         v.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(ids(&mut d).len(), 14, "the layer, its eight handles, four corner circles and its anchor: {:?}", ids(&mut d));
+    let handles = ids(&mut d);
+    let expected: Vec<_> = std::iter::once(layer.clone())
+        .chain((0..8).map(|n| format!("{layer}.handle.{n}")))
+        .chain((0..4).map(|n| format!("{layer}.corner.{n}")))
+        .chain([format!("{layer}.rotation"), format!("{layer}.anchor")])
+        .collect();
+    assert_eq!(handles, expected);
     let r = d.rect(&layer);
     let inside = (r[0] + r[2] / 4.0, r[1] + r[3] / 2.0);
 
