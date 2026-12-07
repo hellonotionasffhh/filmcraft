@@ -163,7 +163,11 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             break;
         }
         if tool_button(app, ui, r, icon, id, label, enabled) {
-            actions.push((cmd.into(), params));
+            if cmd == "transcript.removeFillers" {
+                ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-filter-open"),true));
+            } else if cmd == "transcript.createCaptions" {
+                ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-caption-open"),true));
+            } else { actions.push((cmd.into(), params)); }
         }
         x += 28.0;
     }
@@ -192,7 +196,12 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 
     // ---- segment list
-    let list = Rect::from_min_max(pos2(rect.min.x + 6.0, bar.max.y + 8.0), pos2(rect.max.x - 6.0, style_rect.min.y - 6.0));
+    let mut tools_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(rect.min.x+8.0,bar.max.y+2.0),vec2(rect.width()-16.0,28.0))).id_salt("transcript-review-tools"));
+    tools_ui.horizontal(|ui| {
+        if ui.button("Filters").clicked() { ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-filter-open"),true)); }
+        if ui.button("Caption settings").clicked() { ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-caption-open"),true)); }
+    });
+    let list = Rect::from_min_max(pos2(rect.min.x + 6.0, bar.max.y + 34.0), pos2(rect.max.x - 6.0, style_rect.min.y - 6.0));
     ui.painter().rect_filled(list, 3.0, t.app_bg);
     let q = app.ui.caption_search.to_lowercase();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list.shrink(4.0)).id_salt("caption-list"));
@@ -762,6 +771,139 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
+#[derive(Clone,PartialEq)]
+struct FilterSettings { pauses:bool, fillers:bool, minimum:f64, padding:f64, custom:String }
+impl Default for FilterSettings {
+    fn default()->Self { Self{pauses:true,fillers:true,minimum:0.8,padding:0.15,custom:filmcraft_edit::transcript::DEFAULT_FILLERS.join(", ")} }
+}
+#[derive(Clone)]
+struct ReviewMatch { start:filmcraft_time::Tick,end:filmcraft_time::Tick,label:String,checked:bool }
+#[derive(Clone,Default)]
+struct FilterReview { settings:FilterSettings, cached:Option<(u64,u64,FilterSettings)>, matches:Vec<ReviewMatch> }
+#[derive(Clone,PartialEq)]
+struct CaptionSettings { chars:usize,words:usize,lines:usize,min:f64,max:f64,gap:i64 }
+impl Default for CaptionSettings {
+    fn default()->Self {Self{chars:28,words:7,lines:1,min:0.6,max:3.0,gap:1}}
+}
+#[derive(Clone,Default)]
+struct CaptionReview {
+    settings:CaptionSettings, cached:Option<(u64,u64,CaptionSettings)>,
+    blocks:std::sync::Arc<Vec<filmcraft_edit::transcript::CaptionBlock>>
+}
+fn caption_rules(o:&CaptionSettings)->filmcraft_edit::transcript::CaptionRules {
+    filmcraft_edit::transcript::CaptionRules{max_chars:o.chars,lines:o.lines,
+        min_duration:filmcraft_time::Tick::from_seconds_f64(o.min),
+        max_duration:filmcraft_time::Tick::from_seconds_f64(o.max.max(o.min)),gap_frames:o.gap,
+        ..Default::default()}
+}
+pub fn review_windows(app:&mut FilmcraftApp,ctx:&egui::Context) {
+    use filmcraft_edit::transcript as tx;
+    use filmcraft_time::{Tick,TICKS_PER_SECOND};
+    let Some(seq)=app.session.state.active_sequence else {return};
+    let rev=app.session.revision;
+    let rate=app.session.sequence_rate();
+    let filter_open=egui::Id::unique("personal-filter-open");
+    let mut open=ctx.data(|d|d.get_temp::<bool>(filter_open)).unwrap_or(false);
+    if open {
+        let key=filter_open.with("review");
+        let mut review=ctx.data(|d|d.get_temp::<FilterReview>(key)).unwrap_or_default();
+        let mut seek=None;
+        let mut apply=None;
+        egui::Window::new("Transcript filters").id(filter_open.with("window")).open(&mut open).default_width(340.0).show(ctx,|ui|{
+            ui.horizontal(|ui|{ui.checkbox(&mut review.settings.pauses,"Pauses");ui.checkbox(&mut review.settings.fillers,"Filler words");});
+            if review.settings.pauses {
+                ui.add(egui::Slider::new(&mut review.settings.minimum,0.2..=3.0).text("Minimum pause (s)"));
+                ui.add(egui::Slider::new(&mut review.settings.padding,0.0..=0.5).text("Keep on each side (s)"));
+            }
+            if review.settings.fillers {ui.label("Filler words and phrases (comma separated)");ui.text_edit_singleline(&mut review.settings.custom);}
+            let cache=(rev,seq.0,review.settings.clone());
+            if review.cached.as_ref()!=Some(&cache) {
+                let words=filmcraft_engine::transcript::sequence_words(&app.session);
+                review.matches.clear();
+                if review.settings.pauses {
+                    let ranges=tx::find_pauses(&words,Tick::from_seconds_f64(review.settings.minimum),Tick::from_seconds_f64(review.settings.padding),rate);
+                    review.matches.extend(ranges.into_iter().map(|r|ReviewMatch{start:r.start,end:r.end(),label:"Pause".into(),checked:true}));
+                }
+                if review.settings.fillers {
+                    let fillers:Vec<String>=review.settings.custom.split(',').map(|s|s.trim().to_string()).filter(|s|!s.is_empty()).collect();
+                    for h in tx::find_fillers(&words,&fillers) {
+                        let label=words[h.clone()].iter().map(|w|w.text.as_str()).collect::<Vec<_>>().join(" ");
+                        for r in tx::filler_ranges(&words,&[h],rate) {review.matches.push(ReviewMatch{start:r.start,end:r.end(),label:label.clone(),checked:true});}
+                    }
+                }
+                review.matches.sort_by_key(|r|r.start);
+                review.cached=Some(cache);
+            }
+            let selected=review.matches.iter().filter(|m|m.checked).count();
+            ui.horizontal(|ui|{ui.label(format!("{} matches · {selected} selected",review.matches.len()));if ui.small_button("All").clicked(){for m in &mut review.matches{m.checked=true;}}if ui.small_button("None").clicked(){for m in &mut review.matches{m.checked=false;}}});
+            egui::ScrollArea::vertical().max_height(240.0).show_rows(ui,28.0,review.matches.len(),|ui,rows|{
+                for i in rows {let m=&mut review.matches[i];ui.horizontal(|ui|{
+                    ui.checkbox(&mut m.checked,"");
+                    if ui.button(format!("{} · {:.2}s",m.label,(m.end-m.start).0 as f64/TICKS_PER_SECOND as f64)).clicked(){seek=Some(m.start);}
+                    if ui.small_button("Delete").clicked(){apply=Some(vec![json!({"start":m.start.0,"end":m.end.0})]);}
+                });}
+            });
+            ui.label("Click a match to seek the actual video. Uncheck anything you want to keep.");
+            if ui.add_enabled(selected>0,egui::Button::new("Ripple-delete selected")).clicked(){
+                apply=Some(review.matches.iter().filter(|m|m.checked).map(|m|json!({"start":m.start.0,"end":m.end.0})).collect());
+            }
+        });
+        ctx.data_mut(|d|{d.insert_temp(filter_open,open);d.insert_temp(key,review);});
+        if let Some(t)=seek {app.session.set_playhead(t);}
+        if let Some(ranges)=apply {
+            if let Err(e)=app.session.execute("transcript.applyReviewedCuts",json!({"revision":rev,"sequence":seq.0,"ranges":ranges})){app.ui.status=e.to_string();}
+        }
+    }
+    let cap_open=egui::Id::unique("personal-caption-open");
+    let mut open=ctx.data(|d|d.get_temp::<bool>(cap_open)).unwrap_or(false);
+    if open {
+        let key=cap_open.with("review");
+        let mut review=ctx.data(|d|d.get_temp::<CaptionReview>(key)).unwrap_or_default();
+        let mut seek=None;
+        let mut create=false;
+        egui::Window::new("Caption settings").id(cap_open.with("window")).open(&mut open).default_width(300.0).show(ctx,|ui|{
+            let o=&mut review.settings;
+            ui.add(egui::Slider::new(&mut o.chars,10..=50).text("Characters per line"));
+            ui.add(egui::Slider::new(&mut o.words,1..=24).text("Words per caption"));
+            ui.horizontal(|ui|{ui.label("Lines");ui.selectable_value(&mut o.lines,1,"Single");ui.selectable_value(&mut o.lines,2,"Double");});
+            ui.add(egui::Slider::new(&mut o.min,0.2..=3.0).text("Minimum duration (s)"));
+            ui.add(egui::Slider::new(&mut o.max,0.5..=8.0).text("Maximum duration (s)"));
+            ui.add(egui::Slider::new(&mut o.gap,0..=12).text("Gap (frames)"));
+            let cache=(rev,seq.0,o.clone());
+            if review.cached.as_ref()!=Some(&cache) {
+                let words=filmcraft_engine::transcript::sequence_words(&app.session);
+                review.blocks=std::sync::Arc::new(tx::caption_blocks_limited(&words,&caption_rules(o),rate,o.words));
+                review.cached=Some(cache);
+            }
+            ui.label(format!("{} captions · preview at the current playhead",review.blocks.len()));
+            egui::ScrollArea::vertical().max_height(130.0).show_rows(ui,30.0,review.blocks.len(),|ui,rows|{
+                for i in rows {let b=&review.blocks[i];if ui.button(b.text.replace('\n'," ")).clicked(){seek=Some(b.start);}}
+            });
+            create=ui.add_enabled(!review.blocks.is_empty(),egui::Button::new("Create captions")).clicked();
+        });
+        let o=review.settings.clone();
+        ctx.data_mut(|d|{d.insert_temp(cap_open,open&&!create);d.insert_temp(key,review);});
+        if let Some(t)=seek {app.session.set_playhead(t);}
+        if create {
+            if let Err(e)=app.session.execute("transcript.createCaptions",json!({"maxChars":o.chars,"maxWords":o.words,"lines":o.lines,"minSeconds":o.min,"maxSeconds":o.max.max(o.min),"gapFrames":o.gap})){app.ui.status=e.to_string();}
+        }
+    }
+}
+pub fn caption_review_overlay(app:&FilmcraftApp,ui:&egui::Ui,pic:Rect) {
+    let id=egui::Id::unique("personal-caption-open");
+    if !ui.data(|d|d.get_temp::<bool>(id)).unwrap_or(false) {return}
+    let Some(review)=ui.data(|d|d.get_temp::<CaptionReview>(id.with("review"))) else {return};
+    let Some((rev,seq,_))=review.cached else{return};
+    if rev!=app.session.revision || app.session.state.active_sequence.map(|i|i.0)!=Some(seq){return}
+    let ph=app.session.playhead();
+    let i=review.blocks.partition_point(|b|b.end<=ph);
+    let Some(b)=review.blocks.get(i).filter(|b|b.start<=ph&&ph<b.end) else{return};
+    let font=Tokens::semibold((pic.height()*0.04).clamp(10.0,36.0));
+    let galley=ui.painter().layout_no_wrap(b.text.clone(),font,Color32::WHITE);
+    let pos=pos2(pic.center().x-galley.size().x*0.5,pic.max.y-pic.height()*0.12-galley.size().y);
+    ui.painter().rect_filled(Rect::from_min_size(pos,galley.size()).expand(4.0),3.0,Color32::from_black_alpha(170));
+    ui.painter().galley(pos,galley,Color32::WHITE);
+}
 fn speech_threads(ui:&egui::Ui)->u64 {
     ui.data(|d|d.get_temp::<u64>(egui::Id::unique("speech-cpu-threads"))).unwrap_or(2)
 }

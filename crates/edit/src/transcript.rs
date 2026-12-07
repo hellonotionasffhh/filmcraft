@@ -372,6 +372,9 @@ pub struct CaptionBlock {
 /// block is past half full. Times are snapped to frames, blocks never overlap and keep
 /// `gap_frames` between them.
 pub fn caption_blocks(words: &[SeqWord], rules: &CaptionRules, rate: FrameRate) -> Vec<CaptionBlock> {
+    caption_blocks_limited(words,rules,rate,usize::MAX)
+}
+pub fn caption_blocks_limited(words: &[SeqWord], rules: &CaptionRules, rate: FrameRate, max_words: usize) -> Vec<CaptionBlock> {
     let max_chars = rules.max_chars.max(1);
     let max_lines = rules.lines.max(1);
     let cap_chars = max_chars * max_lines;
@@ -389,7 +392,7 @@ pub fn caption_blocks(words: &[SeqWord], rules: &CaptionRules, rate: FrameRate) 
             let used: usize = lines.iter().sum::<usize>() + lines.len() - 1;
             let sentence_end = prev.text.ends_with(['.', '?', '!']) && used * 2 >= cap_chars;
             let brk =
-                !fits || w.speaker != prev.speaker || w.start - prev.end >= rules.break_pause || w.end - words[a].start > rules.max_duration || sentence_end;
+                i-a >= max_words.max(1) || !fits || w.speaker != prev.speaker || w.start - prev.end >= rules.break_pause || w.end - words[a].start > rules.max_duration || sentence_end;
             if brk {
                 groups.push(a..i);
                 a = i;

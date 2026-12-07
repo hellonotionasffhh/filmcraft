@@ -323,6 +323,18 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let caption_area = Rect::from_min_max(pos2(rect.min.x, content.min.y), pos2(content.max.x, content.min.y + cap_n as f32 * super::timeline_captions::ROW_H));
     let cap_h = if cap_n > 0 { caption_area.height() + DIVIDER_H } else { 0.0 };
     let tracks_area = Rect::from_min_max(pos2(content.min.x, content.min.y + cap_h), content.max);
+    let count_key=egui::Id::unique(("personal-timeline-track-count",seq_id.0));
+    let counts=(seq.video_tracks.len(),seq.audio_tracks.len());
+    let before=ctx.data(|d|d.get_temp::<(usize,usize)>(count_key));
+    ctx.data_mut(|d|d.insert_temp(count_key,counts));
+    if let Some((v,a))=before {
+        if counts.0>v {
+            let need=(counts.0 as f32*app.ui.timeline.video_track_h/(tracks_area.height()-DIVIDER_H).max(1.0)).clamp(0.3,0.80);
+            app.ui.timeline.split=app.ui.timeline.split.max(need);
+            app.ui.timeline.v_scroll=f32::MAX;
+        }
+        if counts.1>a {app.ui.timeline.a_scroll=f32::MAX;}
+    }
     let split_y = tracks_area.min.y + (tracks_area.height() - DIVIDER_H) * app.ui.timeline.split;
     let video_area = Rect::from_min_max(pos2(rect.min.x, tracks_area.min.y), pos2(content.max.x, split_y));
     let audio_area = Rect::from_min_max(pos2(rect.min.x, split_y + DIVIDER_H), pos2(content.max.x, tracks_area.max.y - MASTER_H));

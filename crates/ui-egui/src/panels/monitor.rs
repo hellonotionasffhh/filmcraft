@@ -386,6 +386,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, which: Which)
             PictureCtx { target, frame_size, rate, time, duration, drop_frame, time_display, compare, ref_area, pic, video_area, prefix },
         );
     }
+    if which == Which::Program && show_picture { crate::panels::text::caption_review_overlay(app,ui,pic); }
     drop_indicator(app, ui, video_area, which, &t);
     if cinema {
         ui.set_clip_rect(saved_clip);
@@ -430,6 +431,19 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, which: Which)
         app.ui.status = name.clone();
     }
 
+    if which==Which::Program && show_picture && !compare
+        && let Some(item)=crate::panels::dragged_panel_item(ui)
+        && app.session.project.item(item).is_some_and(|i|i.has_video())
+        && let Some(p)=ui.ctx().pointer_hover_pos().filter(|p|pic.contains(*p))
+    {
+        ui.painter().rect_stroke(pic,4.0,egui::Stroke::new(1.5,t.accent),egui::StrokeKind::Inside);
+        if ui.input(|i|i.pointer.any_released()) {
+            let x=(p.x-pic.min.x)/pic.width()*frame_size.0 as f32;
+            let y=(p.y-pic.min.y)/pic.height()*frame_size.1 as f32;
+            if let Err(e)=app.session.execute("timeline.placeOnCanvas",json!({"item":item.0,"position":[x,y]})){app.ui.status=e.to_string();}
+            crate::panels::clear_drag(ui);
+        }
+    }
     // ---- controls row: timecode | zoom | res | wrench | duration
     let dur_tc = format_time(mark_out.map(|o| o + rate.frame_duration()).unwrap_or(duration) - range_start, rate, drop_frame, time_display, 48000);
     let (bar, zoom_bar) = controls_row(app, ui, rect, which, time, rate, drop_frame, time_display, origin, &dur_tc);

@@ -590,6 +590,28 @@ fn remove_ranges(s: &mut Session, label: &str, ranges: Vec<TimeRange>) -> Result
     Ok(json!({"removed": n, "ticks": total.0, "seconds": total.0 as f64 / TICKS_PER_SECOND as f64}))
 }
 
+fn apply_reviewed_cuts(s: &mut Session,p:&Value)->Result<Value> {
+    if u64_p(p,"revision") != Some(s.revision) || u64_p(p,"sequence") != s.state.active_sequence.map(|id|id.0) {
+        return Err(bad("transcript.applyReviewedCuts","Timeline changed; refresh the filter before deleting"));
+    }
+    let values=p.get("ranges").and_then(Value::as_array).ok_or_else(||bad("transcript.applyReviewedCuts","No selected cuts"))?;
+    let mut ranges=Vec::new();
+    for v in values {
+        let start=v.get("start").and_then(Value::as_i64).map(Tick).ok_or_else(||bad("transcript.applyReviewedCuts","Missing start"))?;
+        let end=v.get("end").and_then(Value::as_i64).map(Tick).ok_or_else(||bad("transcript.applyReviewedCuts","Missing end"))?;
+        if start<Tick::ZERO || end<=start {return Err(bad("transcript.applyReviewedCuts","Invalid range"));}
+        ranges.push(TimeRange::from_bounds(start,end));
+    }
+    ranges.sort_by_key(|r|r.start);
+    let mut merged:Vec<TimeRange>=Vec::new();
+    for r in ranges {
+        if let Some(last)=merged.last_mut().filter(|last|last.end()>=r.start) {
+            *last=TimeRange::from_bounds(last.start,last.end().max(r.end()));
+        } else {merged.push(r)}
+    }
+    remove_ranges(s,"Remove Reviewed Transcript Matches",merged)
+}
+
 fn remove_pauses(s: &mut Session, p: &Value) -> Result<Value> {
     let words = sequence_words(s);
     let min = Tick::from_seconds_f64(f64_p(p, "minSeconds").unwrap_or(1.0));
@@ -620,7 +642,7 @@ fn create_captions(s: &mut Session, p: &Value) -> Result<Value> {
         gap_frames: p.get("gapFrames").and_then(Value::as_i64).unwrap_or(d.gap_frames),
         break_pause: d.break_pause,
     };
-    let blocks = tx::caption_blocks(&words, &rules, s.sequence_rate());
+    let blocks = tx::caption_blocks_limited(&words,&rules,s.sequence_rate(),u64_p(p,"maxWords").unwrap_or(u64::MAX).min(usize::MAX as u64) as usize);
     let format = str_p(p, "format").and_then(CaptionFormat::from_name).unwrap_or_default();
     let name = str_p(p, "name").unwrap_or("Transcript").to_string();
     let n = blocks.len();
@@ -753,6 +775,7 @@ pub fn commands() -> Vec<CommandSpec> {
             set,
             true,
         ),
+        spec("transcript.applyReviewedCuts", "Apply Reviewed Transcript Cuts", &[], r#"{"revision":n,"sequence":id,"ranges":[{"start":tick,"end":tick}]}"#, has_transcript, apply_reviewed_cuts, true),
         spec("transcript.smartEdit", "Smart Edit", &["Sequence", "Transcript"],
             r#"{"transcribe":bool?,"pauses":bool?,"fillers":bool?,"captions":bool?,"voice":bool?,"loudness":bool?,"minSeconds":f?,"keepSeconds":f?,"model":str?}"#,
             has_seq, smart_edit, true),

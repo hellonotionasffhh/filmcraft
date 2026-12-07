@@ -1503,7 +1503,9 @@ pub(crate) fn place_item(s: &mut Session, placement: ItemPlacement<'_>) -> Resul
             // the picture's size at its display aspect, in sequence pixels
             let shown = filmcraft_project::conformed_size(src_size, src_par.unwrap_or(seq_par), seq_par);
             if is_media && shown != (f64::from(frame.0), f64::from(frame.1)) {
-                crate::settings::apply_media_scaling(&mut v, &scaling, frame, shown);
+                let oversize=shown.0>frame.0 as f64 || shown.1>frame.1 as f64;
+                let mode=if oversize && scaling=="none" {"setToFrameSize"} else {scaling.as_str()};
+                crate::settings::apply_media_scaling(&mut v, mode, frame, shown);
             }
             placements.push((vdest, v));
         }
@@ -3386,6 +3388,21 @@ fn build() -> Vec<CommandSpec> {
             edit_matching_sequence(s, p, item, "Overwrite", |s| edit_at_source(s, false))
         }),
         // ================= Timeline gestures =================
+        cmd!("timeline.placeOnCanvas","Place Media on Canvas",[],None,r#"{"item":id,"position":[x,y]}"#,has_seq,|s,p|{
+            let item=item_p(p,"item").ok_or_else(||bad("timeline.placeOnCanvas","No media item"))?;
+            let position=p.get("position").and_then(Value::as_array).filter(|a|a.len()==2 && a.iter().all(|x|x.as_f64().is_some_and(f64::is_finite))).ok_or_else(||bad("timeline.placeOnCanvas","Invalid position"))?.clone();
+            let (video,audio)=s.project.source_streams(item);
+            if !video{return Err(bad("timeline.placeOnCanvas","No video stream"))}
+            let time=s.playhead().0;
+            s.edit_group("Place Media on Canvas",|s|{
+                let placed=s.execute("timeline.place",json!({"item":item.0,"track":"new","audioTrack":if audio {json!("new")}else{Value::Null},"time":time,"video":true,"audio":audio}))?;
+                let clips:Vec<u64>=placed.get("clips").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).filter(|id|s.active_sequence().is_some_and(|q|q.video_tracks.iter().any(|t|t.items.iter().any(|c|c.id.0==*id)))).collect();
+                for clip in clips {
+                    s.execute("effects.setParam",json!({"clip":clip,"effect":"motion","param":"position","value":position}))?;
+                }
+                Ok(placed)
+            })
+        }),
         cmd!(
             "timeline.place",
             "Place Clip",
