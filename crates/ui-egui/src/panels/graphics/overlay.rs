@@ -316,6 +316,8 @@ fn press(
                             actions.push(("graphics.selectLayer".into(), json!({"clip": v.clip.0, "layers": layers})));
                         }
                         *drag = Some(DragState { kind: DragKind::Move, clip: v.clip, layer: v.layer, start: p });
+                    } else if tool == Tool::Selection && let Some(clip) = sel_clip {
+                        *drag = Some(DragState { kind: DragKind::Marquee, clip, layer: 0, start: p });
                     }
                 }
                 Tool::Rectangle | Tool::Ellipse => {
@@ -370,13 +372,21 @@ fn drag_step(
         let cur = resp.interact_pointer_pos().or(hover).unwrap_or(d.start);
         let v = views.iter().find(|v| v.clip == d.clip && v.layer == d.layer);
         let group = move_group(views, v, d, sel_clip, sel_layers);
+        let raw = cur - d.start;
+        let delta = if ui.input(|i| i.modifiers.shift) && matches!(d.kind, DragKind::Move) {
+            if raw.x.abs() >= raw.y.abs() { vec2(raw.x, 0.0) } else { vec2(0.0, raw.y) }
+        } else { raw };
         // Snap in Program Monitor (hold ⌘/Ctrl to move freely); a group snaps by its outline
         let snap_off = match (d.kind, group.first()) {
             (DragKind::Move, Some(_)) if !ui.input(|i| i.modifiers.command) => {
                 let bounds = group.iter().map(|x| Rect::from_points(&x.quad())).reduce(|a, b| a.union(b)).unwrap_or(Rect::NOTHING);
-                crate::panels::monitor_view::snap_move(app, pic, frame, bounds, cur - d.start)
+                let (snapped, mut lines) = crate::panels::monitor_view::snap_move(app, pic, frame, bounds, delta);
+                if ui.input(|i| i.modifiers.shift) {
+                    if raw.x.abs() >= raw.y.abs() { lines.retain(|(vertical, _)| *vertical); (vec2(snapped.x, 0.0), lines) }
+                    else { lines.retain(|(vertical, _)| !*vertical); (vec2(0.0, snapped.y), lines) }
+                } else { (snapped, lines) }
             }
-            _ => (cur - d.start, Vec::new()),
+            _ => (delta, Vec::new()),
         };
         match d.kind {
             DragKind::Move => {
@@ -412,6 +422,11 @@ fn drag_step(
                         painter.circle_stroke(c, 3.0, Stroke::new(1.0, Color32::WHITE));
                     }
                 }
+            }
+            DragKind::Marquee => {
+                let r = Rect::from_two_pos(d.start, cur);
+                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(90, 140, 255, 24));
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, t.accent), StrokeKind::Middle);
             }
             DragKind::NewTextBox => {
                 painter.rect_stroke(Rect::from_two_pos(d.start, cur), 0.0, Stroke::new(1.0, t.danger), StrokeKind::Middle);
@@ -487,6 +502,14 @@ fn drag_step(
                         let r = corner_drag(v, r0, n, d.start, cur);
                         actions.push(("graphics.set".into(), json!({"clip": v.clip.0, "layer": v.layer, "props": {"corner_radius": r}})));
                     }
+                }
+                DragKind::Marquee if moved => {
+                    let r = Rect::from_two_pos(d.start, cur);
+                    let mut layers = if ui.input(|i| i.modifiers.shift) { sel_layers.to_vec() } else { Vec::new() };
+                    layers.extend(views.iter().filter(|v| v.clip == d.clip && r.intersects(Rect::from_points(&v.quad()))).map(|v| v.layer));
+                    layers.sort_unstable();
+                    layers.dedup();
+                    actions.push(("graphics.selectLayer".into(), json!({"clip": d.clip.0, "layers": layers})));
                 }
                 DragKind::NewTextBox if moved => {
                     end_edit(app, ui);

@@ -524,6 +524,90 @@ fn clip_under(app: &FilmcraftApp, pic: Rect, frame: (u32, u32), p: Pos2) -> Opti
     })
 }
 
+/// Non-destructive crop handles. Commit one effect parameter on pointer release.
+#[derive(Clone, Copy)]
+struct CropDrag {
+    sel: Target,
+    edge: usize,
+    start: Pos2,
+    values: [f64; 4],
+    inverse: Affine,
+    size: (u32, u32),
+}
+const CROP_EDGES: [&str; 4] = ["left", "top", "right", "bottom"];
+
+fn crop_quad(m: &Affine, size: (u32, u32), v: [f64; 4]) -> [Pos2; 4] {
+    let (w, h) = (f64::from(size.0), f64::from(size.1));
+    let (l, t, r, b) = (w*v[0]/100.0, h*v[1]/100.0, w*(1.0-v[2]/100.0), h*(1.0-v[3]/100.0));
+    [(l,t), (r,t), (r,b), (l,b)].map(|(x,y)| sp(m, Vec2::new(x,y)))
+}
+
+fn crop_value(d: CropDrag, cur: Pos2) -> f64 {
+    let a = d.inverse.apply(Vec2::new(f64::from(d.start.x), f64::from(d.start.y)));
+    let b = d.inverse.apply(Vec2::new(f64::from(cur.x), f64::from(cur.y)));
+    let delta = match d.edge {
+        0 => (b.x-a.x)*100.0/f64::from(d.size.0.max(1)),
+        1 => (b.y-a.y)*100.0/f64::from(d.size.1.max(1)),
+        2 => (a.x-b.x)*100.0/f64::from(d.size.0.max(1)),
+        _ => (a.y-b.y)*100.0/f64::from(d.size.1.max(1)),
+    };
+    (d.values[d.edge]+delta).clamp(0.0, (99.0-d.values[(d.edge+2)%4]).max(0.0))
+}
+
+fn crop_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect, frame: (u32,u32), actions: &mut Vec<(String, Value)>) -> bool {
+    let Some((sel,it,e,_)) = selected_effect(app).filter(|s| s.3.id == "crop") else { return false };
+    if e.param("zoom").and_then(|p| p.value.as_bool()).unwrap_or(false) { return false; }
+    let Some(seq) = app.session.active_sequence() else { return false };
+    let project = &app.session.project;
+    let mt = it.effect_time_at(app.session.playhead());
+    let size = filmcraft_render::source_size(project,it.item).unwrap_or(frame);
+    let m = frame_to_screen(pic,frame).then_apply(&filmcraft_render::motion_matrix(seq,it,size,filmcraft_render::source_par(project,it.item),mt));
+    let Some(inverse) = m.inverse() else { return false };
+    let values = CROP_EDGES.map(|key| e.f64_at(key,mt));
+    if !values.iter().all(|v| v.is_finite()) { return false; }
+    let quad = crop_quad(&m,size,values);
+    if !quad.iter().all(|p| p.x.is_finite() && p.y.is_finite()) { return false; }
+    let handles = handle_points(&quad);
+    let id = egui::Id::unique("personal-crop");
+    let mut preview = values;
+    let drag_key = id.with("drag");
+    let mut drag = ui.data(|d| d.get_temp::<CropDrag>(drag_key)).filter(|d| d.sel == sel);
+    for (edge, n) in [7usize,4,5,6].into_iter().enumerate() {
+        let center = handles[n];
+        let hit = Rect::from_center_size(center, vec2(20.0,20.0));
+        let resp = ui.interact(hit, id.with(edge), Sense::drag());
+        app.auto.add(&format!("program.crop.{}",CROP_EDGES[edge]),hit,CROP_EDGES[edge]);
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(if edge%2==0 { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical });
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            let start = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).unwrap_or(center);
+            let d = CropDrag {sel,edge,start,values,inverse,size};
+            ui.data_mut(|data| data.insert_temp(drag_key,d));
+            drag=Some(d);
+        }
+        if let Some(d) = drag.filter(|d| d.edge == edge) {
+            let cur = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())).unwrap_or(d.start);
+            let value = crop_value(d,cur);
+            preview[edge] = value;
+            if resp.drag_stopped() {
+                ui.data_mut(|data| data.remove::<CropDrag>(drag_key));
+                if !crate::framework::escape_pressed(ui.ctx()) && (value-d.values[edge]).abs()>0.001 {
+                    actions.push(("effects.setParam".into(),json!({"clip":sel.0.0,"effect":sel.1,"param":CROP_EDGES[edge],"value":value})));
+                }
+            }
+        }
+    }
+    let q = crop_quad(&m,size,preview);
+    ui.painter().add(egui::Shape::closed_line(q.to_vec(),Stroke::new(1.5,app.tokens.accent)));
+    for n in [7usize,4,5,6] {
+        let hr=Rect::from_center_size(handle_points(&q)[n],vec2(8.0,8.0));
+        ui.painter().rect_filled(hr,1.0,Color32::WHITE);
+        ui.painter().rect_stroke(hr,1.0,Stroke::new(1.0,app.tokens.accent),StrokeKind::Middle);
+    }
+    true
+}
+
 /// The selected effect's box (or Corner Pin's corners) on the Program monitor picture `pic`, and
 /// double-clicking a clip's picture to select its Motion.
 pub fn monitor_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect, frame: (u32, u32)) {
@@ -531,6 +615,10 @@ pub fn monitor_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect, fra
         return;
     }
     let mut actions: Vec<(String, Value)> = Vec::new();
+    if crop_overlay(app, ui, pic, frame, &mut actions) {
+        crate::panels::effect_controls::run(app, ui.ctx(), actions);
+        return;
+    }
     let id = egui::Id::unique("program-transform");
     let drag_id = id.with("drag");
     let double = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));

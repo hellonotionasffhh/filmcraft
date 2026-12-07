@@ -15,6 +15,7 @@ pub(super) enum DragKind {
     /// The Type tool dragging out the box of a new paragraph-text layer.
     NewTextBox,
     TextSelect,
+    Marquee,
 }
 
 #[derive(Clone, Copy, Debug)]
