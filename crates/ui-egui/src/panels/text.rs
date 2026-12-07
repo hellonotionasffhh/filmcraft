@@ -736,6 +736,7 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
         ui.heading("Smart Edit");
         if ui.button("Compare takes").clicked(){ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-takes-open"),true));}
+        if ui.button("Fast Auto Cut — no transcription").clicked(){ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-silence-open"),true));}
         ui.label("Create a reversible rough cut in one step.");
         ui.separator();
         ui.add_enabled(speech, egui::Checkbox::new(&mut options.transcribe, "Transcribe missing English dialogue"));
@@ -854,6 +855,59 @@ fn take_review_window(app:&mut FilmcraftApp,ctx:&egui::Context) {
     }
     ctx.data_mut(|d|{d.insert_temp(id,open);d.insert_temp(key,review);});
 }
+#[derive(Clone)]
+struct SilenceOptions{threshold:f64,auto:bool,min:f64,keep:f64,checked:Vec<bool>,review:Option<(u64,usize)>}
+impl Default for SilenceOptions{
+    fn default()->Self{Self{threshold:-40.0,auto:false,min:0.8,keep:0.15,checked:Vec::new(),review:None}}
+}
+fn silence_review_window(app:&mut FilmcraftApp,ctx:&egui::Context){
+    let id=egui::Id::unique("personal-silence-open");
+    let mut open=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
+    if !open{return;}
+    let key=id.with("options");
+    let mut opt=ctx.data(|d|d.get_temp::<SilenceOptions>(key)).unwrap_or_default();
+    let review=app.session.silence_review.as_ref().filter(|r|r.revision==app.session.revision&&r.epoch==app.session.document_epoch&&Some(r.sequence)==app.session.state.active_sequence);
+    if let Some(r)=review{
+        let stamp=(r.revision,r.ranges.len());
+        if opt.review!=Some(stamp){opt.checked=vec![true;r.ranges.len()];opt.review=Some(stamp);}
+    }else{opt.review=None;opt.checked.clear();}
+    let running=app.session.silence_job.is_some();
+    let mut analyze=false;let mut apply=None;let mut seek=None;
+    egui::Window::new("Fast Auto Cut").id(id.with("window")).open(&mut open).default_width(330.0).show(ctx,|ui|{
+        ui.label("Select one dialogue clip. Audio level analysis needs no Whisper model.");
+        ui.checkbox(&mut opt.auto,"Automatic threshold");
+        if !opt.auto {ui.add(egui::Slider::new(&mut opt.threshold,-80.0..=-15.0).text("Threshold dBFS"));}
+        ui.add(egui::Slider::new(&mut opt.min,0.2..=3.0).text("Minimum silence (s)"));
+        ui.add(egui::Slider::new(&mut opt.keep,0.0..=0.5).text("Keep each side (s)"));
+        analyze=ui.add_enabled(!running,egui::Button::new("Analyze audio")).clicked();
+        if running{ui.label("Analyzing audio — see background task progress");}
+        if let Some(r)=review{
+            ui.label(format!("{} proposed cuts",r.ranges.len()));
+            egui::ScrollArea::vertical().max_height(220.0).show_rows(ui,25.0,r.ranges.len(),|ui,rows|{
+                for i in rows{
+                    let range=r.ranges[i];
+                    ui.horizontal(|ui|{
+                        ui.checkbox(&mut opt.checked[i],"");
+                        if ui.button(format!("{:.2}s — {:.2}s",range.start.0 as f64/filmcraft_time::TICKS_PER_SECOND as f64,range.end().0 as f64/filmcraft_time::TICKS_PER_SECOND as f64)).clicked(){seek=Some(range.start);}
+                    });
+                }
+            });
+            ui.label("Review quiet speech and breaths. Ripple deletion also affects synced tracks.");
+            if ui.add_enabled(opt.checked.iter().any(|b|*b),egui::Button::new("Ripple-delete selected")).clicked(){
+                apply=Some(opt.checked.iter().enumerate().filter_map(|(i,b)|b.then_some(i)).collect::<Vec<_>>());
+            }
+        }
+    });
+    if let Some(t)=seek{app.session.set_playhead(t);}
+    if analyze{
+        if let Err(e)=app.session.execute("transcript.analyzeSilence",json!({"threshold":opt.threshold,"autoThreshold":opt.auto,"minSeconds":opt.min,"keepSeconds":opt.keep})){app.ui.status=e.to_string();}
+        else{opt.review=None;opt.checked.clear();}
+    }else if let Some(indices)=apply{
+        if let Err(e)=app.session.execute("transcript.applySilence",json!({"indices":indices})){app.ui.status=e.to_string();}
+        else{open=false;}
+    }
+    ctx.data_mut(|d|{d.insert_temp(id,open);d.insert_temp(key,opt);});
+}
 pub fn review_windows(app:&mut FilmcraftApp,ctx:&egui::Context) {
     use filmcraft_edit::transcript as tx;
     use filmcraft_time::{Tick,TICKS_PER_SECOND};
@@ -861,6 +915,7 @@ pub fn review_windows(app:&mut FilmcraftApp,ctx:&egui::Context) {
     let rev=app.session.revision;
     let rate=app.session.sequence_rate();
     take_review_window(app,ctx);
+    silence_review_window(app,ctx);
     let filter_open=egui::Id::unique("personal-filter-open");
     let mut open=ctx.data(|d|d.get_temp::<bool>(filter_open)).unwrap_or(false);
     if open {

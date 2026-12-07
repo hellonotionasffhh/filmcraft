@@ -180,9 +180,123 @@ fn finish_speech_job(job: &crate::Job, r: std::result::Result<String,String>, el
     *speech_lock(&job.result) = Some(report);
     job.progress.finished.store(true, Ordering::Release);
 }
+#[derive(Clone)]
+pub struct SilenceReview{
+    pub revision:u64,
+    pub epoch:u64,
+    pub sequence:ItemId,
+    pub ranges:Vec<TimeRange>,
+}
+pub struct PendingSilence{
+    job:u64,
+    revision:u64,
+    epoch:u64,
+    sequence:ItemId,
+    output:Arc<std::sync::Mutex<Option<Vec<TimeRange>>>>,
+}
+fn analyze_silence(s:&mut Session,p:&Value)->Result<Value>{
+    use std::sync::atomic::Ordering;
+    if speech_busy(s){return Err(EngineError::Other("Another audio analysis is running".into()));}
+    let seq=s.state.active_sequence.ok_or(EngineError::NoSequence)?;
+    let q=s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let selected=&s.state.selection;
+    let selected_links:Vec<_>=q.video_tracks.iter().flat_map(|t| &t.items)
+        .filter(|c|selected.contains(&c.id)).filter_map(|c|c.link).collect();
+    let mut candidates=q.audio_tracks.iter().filter(|t|t.enabled)
+        .flat_map(|t|&t.items).filter(|c|c.enabled);
+    let clip=if selected.is_empty(){
+        let first=candidates.next();
+        if candidates.next().is_some(){None}else{first}
+    }else{
+        let mut matched=candidates.filter(|c|selected.contains(&c.id)||c.link.is_some_and(|l|selected_links.contains(&l)));
+        let first=matched.next();
+        if matched.next().is_some(){None}else{first}
+    }.ok_or_else(||bad("transcript.analyzeSilence","Select exactly one dialogue clip with its linked audio"))?;
+    if clip.reverse||clip.frame_hold.is_some()||(clip.speed-1.0).abs()>1e-9 {
+        return Err(bad("transcript.analyzeSilence","Select a normal-speed, forward dialogue clip"));
+    }
+    let item=media_item(s,clip.item).ok_or_else(||bad("transcript.analyzeSilence","Select original dialogue media"))?;
+    let src=s.source(item).ok_or_else(||bad("transcript.analyzeSilence","Audio source unavailable"))?;
+    if !src.info().has_audio(){return Err(bad("transcript.analyzeSilence","No audio stream"));}
+    let sr=filmcraft_speech::SAMPLE_RATE;
+    let offset=clip.source_in.to_units_floor(sr as i64).max(0);
+    let n=clip.duration.to_units_floor(sr as i64).max(0) as usize;
+    let start=clip.start;
+    let end=clip.end();
+    let rate=q.settings.frame_rate;
+    let threshold=f64_p(p,"threshold").filter(|v|v.is_finite()).unwrap_or(-40.0).clamp(-80.0,-15.0) as f32;
+    let min=f64_p(p,"minSeconds").filter(|v|v.is_finite()).unwrap_or(0.8).clamp(0.2,10.0);
+    let keep=f64_p(p,"keepSeconds").filter(|v|v.is_finite()).unwrap_or(0.15).clamp(0.0,0.5);
+    let auto=bool_p(p,"autoThreshold").unwrap_or(false);
+    if n==0{return Err(bad("transcript.analyzeSilence","Empty audio range"));}
+    let job=speech_job(s,"Analyzing dialogue silence".into());
+    job.progress.total.store(n as u64,Ordering::Relaxed);
+    let id=job.id;
+    let worker=job.clone();
+    let output=Arc::new(std::sync::Mutex::new(None));
+    let out=output.clone();
+    let run=move||{
+        let started=web_time::Instant::now();
+        let result=(||->std::result::Result<String,String>{
+            let mut levels=Vec::new();
+            let block=sr as usize*20;
+            for pos in (0..n).step_by(block){
+                if worker.progress.cancel.load(Ordering::Relaxed){return Err("Silence analysis cancelled".into());}
+                let len=(n-pos).min(block);
+                let audio=src.audio(offset+pos as i64,len,sr).map_err(|e|e.to_string())?;
+                let frames=len.div_ceil(sr as usize/100);
+                let mut db=vec![-120.0f32;frames];
+                if audio.channels.is_empty(){return Err("Audio decoder returned no channels".into());}
+                // Maximum RMS across channels avoids falsely detecting phase-cancelled dialogue.
+                for channel in &audio.channels{
+                    for (a,b) in db.iter_mut().zip(filmcraft_speech::vad::frame_db(channel)){*a=(*a).max(b);}
+                }
+                levels.extend(db);
+                worker.progress.done.store((pos+len) as u64,Ordering::Relaxed);
+                *speech_lock(&worker.progress.status)=format!("Analyzing {:.0} / {:.0} seconds",(pos+len) as f64/sr as f64,n as f64/sr as f64);
+            }
+            let threshold=if auto{filmcraft_speech::vad::threshold(&levels).clamp(-65.0,-30.0)}else{threshold};
+            let ranges=tx::silence_ranges(&levels,threshold,min,keep,start,end,rate);
+            let count=ranges.len();
+            *speech_lock(&out)=Some(ranges);
+            Ok(format!("{count} proposed silence cuts"))
+        })();
+        finish_speech_job(&worker,result,started.elapsed().as_secs_f64());
+    };
+    let run=crate::export_tools::guard_job(job.progress.clone(),job.result.clone(),run);
+    std::thread::Builder::new().name("filmcraft-silence".into()).spawn(run).map_err(|e|EngineError::Other(e.to_string()))?;
+    s.silence_review=None;
+    s.silence_job=Some(PendingSilence{job:id,revision:s.revision,epoch:s.document_epoch,sequence:seq,output});
+    s.jobs.push(job);
+    Ok(json!({"job":id}))
+}
+fn poll_silence(s:&mut Session){
+    use std::sync::atomic::Ordering;
+    let Some(p)=s.silence_job.as_ref()else{return};
+    let job=s.jobs.iter().find(|j|j.id==p.job);
+    if job.is_some_and(|j|!j.progress.finished.load(Ordering::Acquire)){return;}
+    let cancelled=job.is_none_or(|j|j.progress.cancel.load(Ordering::Relaxed));
+    let Some(p)=s.silence_job.take()else{return};
+    if cancelled||p.epoch!=s.document_epoch||p.revision!=s.revision{return;}
+    let Some(ranges)=speech_lock(&p.output).take()else{return};
+    s.silence_review=Some(SilenceReview{revision:p.revision,epoch:p.epoch,sequence:p.sequence,ranges});
+}
+fn apply_silence(s:&mut Session,p:&Value)->Result<Value>{
+    let review=s.silence_review.as_ref().filter(|r|r.epoch==s.document_epoch&&r.revision==s.revision&&Some(r.sequence)==s.state.active_sequence)
+        .ok_or_else(||bad("transcript.applySilence","Run silence analysis again: timeline changed"))?;
+    let ids=p.get("indices").and_then(Value::as_array).ok_or_else(||bad("transcript.applySilence","Select cuts to remove"))?;
+    let mut ranges=Vec::new();
+    for v in ids{
+        let i=v.as_u64().and_then(|n|usize::try_from(n).ok()).ok_or_else(||bad("transcript.applySilence","Invalid cut index"))?;
+        ranges.push(*review.ranges.get(i).ok_or_else(||bad("transcript.applySilence","Invalid cut index"))?);
+    }
+    let result=remove_ranges(s,"Fast Auto Cut",tx::merge_ranges(ranges))?;
+    s.silence_review=None;
+    Ok(result)
+}
 fn speech_busy(s: &Session) -> bool {
     use std::sync::atomic::Ordering;
-    !s.speech_jobs.is_empty() || s.jobs.iter().any(|j| j.label.starts_with("Downloading Whisper")
+    s.silence_job.is_some() || !s.speech_jobs.is_empty() || s.jobs.iter().any(|j| j.label.starts_with("Downloading Whisper")
         && !j.progress.finished.load(Ordering::Acquire))
 }
 /// GUI path: native worker, bounded parallelism, chunked decode, real recognizer progress, cancel.
@@ -283,6 +397,7 @@ fn generate_background(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"job":id}))
 }
 pub fn poll(s: &mut Session) {
+    poll_silence(s);
     use std::sync::atomic::Ordering;
     let mut i = 0;
     while i<s.speech_jobs.len() {
@@ -820,6 +935,8 @@ pub fn commands() -> Vec<CommandSpec> {
             set,
             true,
         ),
+        spec("transcript.analyzeSilence","Analyze Silence", &[], r#"{"threshold":f?,"autoThreshold":bool?,"minSeconds":f?,"keepSeconds":f?}"#,has_seq,analyze_silence,false),
+        spec("transcript.applySilence","Apply Reviewed Silence Cuts", &[],r#"{"indices":[n]}"#,has_seq,apply_silence,true),
         spec("transcript.assembleTakes", "Assemble Smart Takes", &[], r#"{"revision":n,"choices":[n|null]}"#, has_seq, assemble_takes, true),
         spec("transcript.applyReviewedCuts", "Apply Reviewed Transcript Cuts", &[], r#"{"revision":n,"sequence":id,"ranges":[{"start":tick,"end":tick}]}"#, has_transcript, apply_reviewed_cuts, true),
         spec("transcript.smartEdit", "Smart Edit", &["Sequence", "Transcript"],

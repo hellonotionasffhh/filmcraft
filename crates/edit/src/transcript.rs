@@ -479,6 +479,44 @@ pub fn blocks_to_captions(blocks: &[CaptionBlock], ctx: &mut EditCtx) -> Vec<Cap
         .collect()
 }
 
+/// Propose silence removals from 10 ms RMS levels, preserving padding and both audible edges.
+/// Never propose deleting an entire silent recording. The caller must review before applying.
+pub fn silence_ranges(levels:&[f32], threshold:f32, min_seconds:f64, keep_seconds:f64, start:Tick, end:Tick, rate:FrameRate)->Vec<TimeRange>{
+    if !levels.iter().any(|v| *v>threshold) {return Vec::new();}
+    let mut out=Vec::new();
+    let min=(min_seconds*100.0).ceil().max(1.0) as usize;
+    let pad=(keep_seconds*100.0).ceil().max(0.0) as usize;
+    let mut i=0;
+    while i<levels.len(){
+        if levels[i]>threshold {i+=1;continue;}
+        let a=i;
+        while i<levels.len() && levels[i]<=threshold{i+=1;}
+        if i-a<min || i-a<=2*pad {continue;}
+        let raw_a=start+Tick::from_seconds_f64((a+pad) as f64/100.0);
+        let raw_b=(start+Tick::from_seconds_f64((i-pad) as f64/100.0)).min(end);
+        let mut sa=rate.snap(raw_a);
+        if sa<raw_a{sa+=rate.frame_duration();}
+        let mut sb=rate.snap(raw_b);
+        if sb>raw_b{sb-=rate.frame_duration();}
+        if sb>sa {out.push(TimeRange::from_bounds(sa,sb));}
+    }
+    out
+}
+#[cfg(test)]
+mod personal_silence_tests{
+    use super::*;
+    #[test]
+    fn only_silent_intervals_and_never_an_entire_recording(){
+        let mut levels=vec![-20.0;300];
+        levels[100..200].fill(-70.0);
+        let rate=FrameRate::default();
+        let ranges=silence_ranges(&levels,-40.0,0.5,0.15,Tick::ZERO,Tick::from_seconds_f64(3.0),rate);
+        assert_eq!(ranges.len(),1);
+        assert!(ranges[0].start>=Tick::from_seconds_f64(1.15));
+        assert!(ranges[0].end()<=Tick::from_seconds_f64(1.85));
+        assert!(silence_ranges(&[-80.0;300],-40.0,0.5,0.15,Tick::ZERO,Tick::from_seconds_f64(3.0),rate).is_empty());
+    }
+}
 /// An alternative take, in original source media time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TakeSentence {

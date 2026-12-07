@@ -580,6 +580,8 @@ pub struct Session {
     /// Scene Edit Detection jobs whose results are applied when they finish.
     pub scene_jobs: Vec<scene_detect::PendingScene>,
     pub speech_jobs: Vec<transcript::PendingSpeech>,
+    pub silence_job: Option<transcript::PendingSilence>,
+    pub silence_review: Option<transcript::SilenceReview>,
     /// Effect presets (built-in + the user's, persisted in the data directory).
     pub presets: presets::PresetLibrary,
     /// User-saved caption track styles, persisted in the data directory.
@@ -694,6 +696,8 @@ impl Session {
             mask_jobs: Vec::new(),
             scene_jobs: Vec::new(),
             speech_jobs: Vec::new(),
+            silence_job: None,
+            silence_review: None,
             presets: Default::default(),
             caption_style_presets: Default::default(),
             caption_style_clipboard: None,
