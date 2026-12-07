@@ -1,7 +1,7 @@
 name: Personal FilmCraft Windows
 on:
   push:
-    branches: [personal-editor]
+    branches: [personal-editor, personal-canvas]
     paths:
       - '.github/workflows/personal-windows.yml'
       - 'apps/**'
@@ -45,6 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: personal-whisper-windows-x64
+          shared-key: personal-whisper-windows-x64
       - name: Build native FilmCraft with offline Whisper and existing neural voices
         shell: pwsh
         env:
