@@ -146,6 +146,209 @@ fn transcriber(s: &Session, p: &Value) -> Result<Arc<dyn Transcriber>> {
     filmcraft_speech::load(&dir, model).map_err(speech_err)
 }
 
+/// A speech task's result is applied only on the session thread. The snapshot prevents stale
+/// media or a later manual transcript from being overwritten by a worker.
+pub struct PendingSpeech {
+    job: u64,
+    epoch: u64,
+    revision: u64,
+    snapshot: Arc<Project>,
+    output: Arc<std::sync::Mutex<Option<Vec<(ItemId, Transcript)>>>>,
+    smart_edit: Option<Value>,
+}
+fn speech_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+fn speech_job(s: &Session, label: String) -> crate::Job {
+    crate::Job { id: s.jobs.iter().map(|j| j.id).max().unwrap_or(0)+1,
+        label, progress: Default::default(), result: Default::default() }
+}
+fn finish_speech_job(job: &crate::Job, r: std::result::Result<String,String>, elapsed: f64) {
+    use std::sync::atomic::Ordering;
+    let report = match r {
+        Ok(status) => {
+            *speech_lock(&job.progress.status) = status;
+            job.progress.done.store(job.progress.total.load(Ordering::Relaxed), Ordering::Relaxed);
+            Ok(filmcraft_export::Report { path: String::new(), seconds: elapsed, ..Default::default() })
+        }
+        Err(e) => {
+            *speech_lock(&job.progress.status) = e.clone();
+            *speech_lock(&job.progress.error) = Some(e.clone());
+            Err(e)
+        }
+    };
+    *speech_lock(&job.result) = Some(report);
+    job.progress.finished.store(true, Ordering::Release);
+}
+fn speech_busy(s: &Session) -> bool {
+    use std::sync::atomic::Ordering;
+    !s.speech_jobs.is_empty() || s.jobs.iter().any(|j| j.label.starts_with("Downloading Whisper")
+        && !j.progress.finished.load(Ordering::Acquire))
+}
+/// GUI path: native worker, bounded parallelism, chunked decode, real recognizer progress, cancel.
+/// The synchronous command remains available for scripts and tests.
+fn generate_background(s: &mut Session, p: &Value) -> Result<Value> {
+    use std::sync::atomic::Ordering;
+    if cfg!(target_arch = "wasm32") { return generate(s,p); }
+    if speech_busy(s) { return Err(EngineError::Other("A speech task is already running".into())); }
+    let smart = p.get("smartEdit").cloned();
+    let mut items = if smart.is_some() || bool_p(p,"sequence").unwrap_or(false) {
+        s.active_sequence().map(|q| q.audio_tracks.iter().flat_map(|t| &t.items)
+            .filter(|c| c.enabled).filter_map(|c| media_item(s,c.item)).collect::<BTreeSet<_>>().into_iter().collect())
+            .unwrap_or_default()
+    } else { targets(s,p) };
+    if bool_p(p,"onlyMissing").unwrap_or(true) { items.retain(|i| !s.project.transcripts.contains_key(i)); }
+    if items.is_empty() {
+        return if let Some(args) = smart { smart_edit(s,&args) }
+            else { Err(EngineError::Other("No untranscribed audio media in this sequence".into())) };
+    }
+    let model = str_p(p,"model").unwrap_or(&s.prefs.media_analysis.whisper_model).to_string();
+    let installed = s.transcriber.clone();
+    let dir = models_dir();
+    if installed.is_none() {
+        let m = filmcraft_speech::models::find(&model).ok_or_else(|| speech_err(SpeechError::UnknownModel(model.clone())))?;
+        let d = dir.as_ref().ok_or_else(|| EngineError::Other("No speech model directory".into()))?;
+        if !filmcraft_speech::models::installed(d,m) { return Err(speech_err(SpeechError::NotInstalled(model))); }
+    }
+    let opts = Options {
+        language: str_p(p,"language").filter(|l| *l!="auto").map(str::to_string)
+            .or_else(|| if s.prefs.media_analysis.language_auto_detect { None } else { Some(s.prefs.media_analysis.default_language.clone()) }),
+        diarize: bool_p(p,"diarize").unwrap_or(false),
+        max_speakers: Options::default().max_speakers,
+    };
+    let threads = u64_p(p,"threads").unwrap_or(2).clamp(1,8) as usize;
+    let work: Vec<_> = items.into_iter().filter_map(|item| {
+        let ItemKind::Media(m) = &s.project.item(item)?.kind else { return None };
+        let n = m.duration().to_units_floor(filmcraft_speech::SAMPLE_RATE as i64).max(0) as usize;
+        let src = s.source(item)?;
+        (n>0 && src.info().has_audio()).then_some((item,n,src))
+    }).collect();
+    if work.is_empty() { return Err(EngineError::Other("No audio to transcribe".into())); }
+    let total: u64 = work.iter().map(|(_,n,_)| *n as u64).sum();
+    let job = speech_job(s,format!("Transcribing {model}"));
+    job.progress.total.store(total,Ordering::Relaxed);
+    *speech_lock(&job.progress.status) = "Loading speech model".into();
+    let id = job.id;
+    let output = Arc::new(std::sync::Mutex::new(None));
+    let out = output.clone();
+    let worker = job.clone();
+    let run = move || {
+        let started = web_time::Instant::now();
+        let prog = &worker.progress;
+        let result = (|| -> std::result::Result<String,String> {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| e.to_string())?;
+            let rec = match installed {
+                Some(r) => r,
+                None => pool.install(|| filmcraft_speech::load(dir.as_deref().ok_or_else(|| SpeechError::Io("No speech model directory".into()))?, &model)).map_err(|e|e.to_string())?,
+            };
+            let mut completed = Vec::new();
+            let mut base = 0u64;
+            let sr = filmcraft_speech::SAMPLE_RATE;
+            // Decode 20 seconds at a time; keep only mono samples, not all channels of a long take.
+            let block = sr as usize * 20;
+            for (item,n,src) in work {
+                let mut audio = Vec::with_capacity(n);
+                for start in (0..n).step_by(block) {
+                    if prog.cancel.load(Ordering::Relaxed) { return Err("Transcription cancelled; nothing changed".into()); }
+                    *speech_lock(&prog.status) = format!("Reading audio: {:.0} / {:.0} seconds", start as f64/sr as f64, n as f64/sr as f64);
+                    let len = block.min(n-start);
+                    let buf = src.audio(start as i64,len,sr).map_err(|e|e.to_string())?;
+                    let mono = filmcraft_speech::downmix(&buf.channels);
+                    audio.extend(mono.into_iter().take(len));
+                    audio.resize(start+len,0.0);
+                }
+                let mut callback = |fraction:f32,status:&str| {
+                    prog.done.store(base+(fraction.clamp(0.0,1.0)*n as f32) as u64,Ordering::Relaxed);
+                    *speech_lock(&prog.status) = status.to_string();
+                    !prog.cancel.load(Ordering::Relaxed)
+                };
+                let mut tr = pool.install(|| rec.transcribe(&audio,&opts,&mut callback)).map_err(|e|e.to_string())?;
+                if prog.cancel.load(Ordering::Relaxed) { return Err("Transcription cancelled; nothing changed".into()); }
+                tr.normalize();
+                completed.push((item,tr));
+                base += n as u64;
+                prog.done.store(base,Ordering::Relaxed);
+            }
+            let count:usize = completed.iter().map(|(_,t)| t.words.len()).sum();
+            *speech_lock(&out) = Some(completed);
+            Ok(format!("Transcribed {count} words"))
+        })();
+        finish_speech_job(&worker,result,started.elapsed().as_secs_f64());
+    };
+    let run = crate::export_tools::guard_job(job.progress.clone(),job.result.clone(),run);
+    std::thread::Builder::new().name("filmcraft-speech".into()).spawn(run).map_err(|e|EngineError::Other(e.to_string()))?;
+    s.speech_jobs.push(PendingSpeech { job:id,epoch:s.document_epoch,revision:s.revision,
+        snapshot:s.project.clone(),output,smart_edit:smart });
+    s.jobs.push(job);
+    Ok(json!({"job":id}))
+}
+pub fn poll(s: &mut Session) {
+    use std::sync::atomic::Ordering;
+    let mut i = 0;
+    while i<s.speech_jobs.len() {
+        let job = s.jobs.iter().find(|j| j.id==s.speech_jobs[i].job);
+        if job.is_some_and(|j| !j.progress.finished.load(Ordering::Acquire)) { i+=1; continue; }
+        let cancelled=job.is_none_or(|j|j.progress.cancel.load(Ordering::Relaxed));
+        let pending=s.speech_jobs.remove(i);
+        let Some(mut done)=speech_lock(&pending.output).take().filter(|_|!cancelled) else {continue};
+        if pending.epoch!=s.document_epoch { s.toast("Transcription discarded: project changed"); continue; }
+        let unchanged=s.revision==pending.revision;
+        let total=done.len();
+        done.retain(|(id,_)| {
+            let same_item = match (pending.snapshot.item(*id),s.project.item(*id)) {
+                (Some(a),Some(b))=>serde_json::to_value(a).ok().zip(serde_json::to_value(b).ok()).is_some_and(|(a,b)|a==b),
+                _=>false,
+            };
+            let same_transcript=match (pending.snapshot.transcripts.get(id),s.project.transcripts.get(id)) {
+                (None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false
+            };
+            same_item && same_transcript
+        });
+        if done.is_empty() { s.toast("Transcription discarded: source media changed"); continue; }
+        let all=done.len()==total;
+        if let Err(e)=s.edit("Transcribe",move |pr,_| {
+            for (id,t) in done {pr.transcripts.insert(id,Arc::new(t));} Ok(())
+        }) {s.error_toast("transcript.generateBackground",e.to_string());continue}
+        if let Some(mut p)=pending.smart_edit {
+            if unchanged && all {
+                p["transcribe"]=json!(false);
+                if let Err(e)=s.execute("transcript.smartEdit",p) {s.error_toast("transcript.smartEdit",e.to_string());}
+            } else {s.toast("Transcript ready. Timeline changed during analysis; review and apply Smart Edit again.");}
+        } else {s.toast("Transcription ready");}
+    }
+}
+fn download_background(s:&mut Session,p:&Value)->Result<Value> {
+    use std::sync::atomic::Ordering;
+    if speech_busy(s) {return Err(EngineError::Other("A speech task is already running".into()));}
+    let model=str_p(p,"model").unwrap_or(&s.prefs.media_analysis.whisper_model).to_string();
+    let m=filmcraft_speech::models::find(&model).ok_or_else(||speech_err(SpeechError::UnknownModel(model.clone())))?;
+    let dir=models_dir().ok_or_else(||EngineError::Other("No speech model directory".into()))?;
+    if filmcraft_speech::models::installed(&dir,m) {return Ok(json!({"installed":true}));}
+    #[cfg(feature="speech-download")]
+    {
+        let job=speech_job(s,format!("Downloading Whisper {model}"));
+        job.progress.total.store(filmcraft_speech::models::missing_bytes(&dir,m),Ordering::Relaxed);
+        let id=job.id;
+        let worker=job.clone();
+        let run=move || {
+            let started=web_time::Instant::now();
+            let result=filmcraft_speech::models::download(&dir,m,&mut |done,total,file| {
+                worker.progress.done.store(done,Ordering::Relaxed);
+                worker.progress.total.store(total,Ordering::Relaxed);
+                *speech_lock(&worker.progress.status)=format!("Downloading {file}");
+                !worker.progress.cancel.load(Ordering::Relaxed)
+            }).map(|_|"Speech model installed".into()).map_err(|e|e.to_string());
+            finish_speech_job(&worker,result,started.elapsed().as_secs_f64());
+        };
+        let run=crate::export_tools::guard_job(job.progress.clone(),job.result.clone(),run);
+        std::thread::Builder::new().name("filmcraft-speech-download".into()).spawn(run).map_err(|e|EngineError::Other(e.to_string()))?;
+        s.jobs.push(job);
+        Ok(json!({"job":id}))
+    }
+    #[cfg(not(feature="speech-download"))]
+    {let _=(m,dir); Err(EngineError::Other("Model downloading not enabled".into()))}
+}
+
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let items = targets(s, p);
     if items.is_empty() {
@@ -556,6 +759,8 @@ pub fn commands() -> Vec<CommandSpec> {
         spec("transcript.delete", "Delete Transcript", &["Sequence", "Transcript"], r#"{"items":[id]?}"#, has_transcripts, delete, true),
         spec("transcript.inspect", "Inspect Transcript", &[], r#"{"paragraphGapSeconds":f?}"#, always, inspect, false),
         spec("transcript.search", "Search Transcript", &[], r#"{"query":str}"#, always, search, false),
+        spec("transcript.generateBackground", "Transcribe in Background", &[], r#"{"sequence":bool?,"onlyMissing":bool?,"model":str?,"threads":n?,"language":str?,"diarize":bool?,"smartEdit":object?}"#, can_transcribe, generate_background, false),
+        spec("transcript.downloadBackground", "Download Speech Model in Background", &[], r#"{"model":str?}"#, can_download, download_background, false),
         spec("transcript.models", "List Speech Models", &[], "{}", always, models, false),
         spec("transcript.downloadModel", "Download Speech Model", &[], r#"{"model":"whisper-base"?}"#, can_download, download_model, true),
         spec("transcript.select", "Mark Selected Text", &[], r#"{"from":word,"to":word?}"#, has_transcript, select, true),

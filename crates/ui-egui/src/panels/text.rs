@@ -597,10 +597,20 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             e.enabled = Some(available);
         }
         if available && resp.clicked() {
-            actions.push(("transcript.generate".into(), json!({})));
+            actions.push(("transcript.generateBackground".into(), json!({"sequence":true,"onlyMissing":true,"threads":speech_threads(ui)})));
         } else if !available {
             resp.on_hover_text(note);
         }
+        let model = app.session.prefs.media_analysis.whisper_model.clone();
+        let mut child=ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.min.x+10.0,r.max.y+10.0),rect.max)).id_salt("speech-model-actions"));
+        child.horizontal_wrapped(|ui| {
+            if ui.button(format!("Download {model}")).on_hover_text("Download the selected speech model once for offline use").clicked() {
+                actions.push(("transcript.downloadBackground".into(),json!({"model":model})));
+            }
+            let mut threads=speech_threads(ui);
+            ui.add(egui::Slider::new(&mut threads,1..=4).text("CPU threads"));
+            ui.data_mut(|d|d.insert_temp(egui::Id::unique("speech-cpu-threads"),threads));
+        });
         run(app, ui, actions);
         return;
     }
@@ -744,10 +754,17 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let p = json!({"transcribe": speech && options.transcribe, "pauses": options.pauses,
             "fillers": options.fillers, "captions": options.captions, "voice": options.voice,
             "loudness": options.loudness, "minSeconds": options.minimum, "keepSeconds": options.padding});
-        run(app, ui, vec![("transcript.smartEdit".into(), p)]);
+        if speech && options.transcribe {
+            run(app,ui,vec![("transcript.generateBackground".into(),json!({"sequence":true,"onlyMissing":true,"language":"en","diarize":false,"threads":speech_threads(ui),"smartEdit":p}))]);
+        } else {
+            run(app, ui, vec![("transcript.smartEdit".into(), p)]);
+        }
     }
 }
 
+fn speech_threads(ui:&egui::Ui)->u64 {
+    ui.data(|d|d.get_temp::<u64>(egui::Id::unique("speech-cpu-threads"))).unwrap_or(2)
+}
 fn filmcraft_speech_available(app: &FilmcraftApp) -> bool {
     app.session.transcriber.is_some() || filmcraft_engine::transcript::speech_available()
 }
