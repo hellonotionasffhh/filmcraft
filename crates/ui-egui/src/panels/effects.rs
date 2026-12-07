@@ -31,7 +31,39 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         crate::widgets::search_field(&mut child, &mut q, tl!("Search effects"), sr.width(), &t);
     }
     app.ui.effects_search = q.clone();
-    let body = Rect::from_min_max(pos2(rect.min.x, sr.max.y + 6.0), rect.max);
+    let tabs=Rect::from_min_size(pos2(rect.min.x+8.0,sr.max.y+4.0),vec2((rect.width()-16.0).max(1.0),24.0));
+    let key=egui::Id::unique("personal-effects-tab");
+    let mut mode=ui.data(|d|d.get_temp::<u8>(key)).unwrap_or(0);
+    let mut tab_ui=ui.new_child(egui::UiBuilder::new().max_rect(tabs).id_salt("effect-shortlists"));
+    tab_ui.horizontal(|ui|{
+        ui.selectable_value(&mut mode,0,"All");
+        ui.selectable_value(&mut mode,1,"Recent");
+        ui.selectable_value(&mut mode,2,"Favorites");
+    });
+    ui.data_mut(|d|d.insert_temp(key,mode));
+    let body = Rect::from_min_max(pos2(rect.min.x, tabs.max.y + 4.0), rect.max);
+    if mode!=0{
+        let ids=if mode==1{app.session.prefs.recent_effects.clone()}else{app.session.prefs.favorite_effects.clone()};
+        let mut child=ui.new_child(egui::UiBuilder::new().max_rect(body.shrink(6.0)).id_salt("shortlist"));
+        let mut apply=None;let mut star=None;
+        egui::ScrollArea::vertical().show(&mut child,|ui|{
+            if ids.is_empty(){ui.label(if mode==1{"Effects you apply will appear here."}else{"Star effects in the All tab to keep them here."});}
+            for id in &ids{
+                let Some(d)=filmcraft_project::find_effect(id)else{continue;};
+                if !matches_effect(d,q.trim()){continue;}
+                ui.horizontal(|ui|{
+                    let saved=app.session.prefs.favorite_effects.contains(id);
+                    if ui.small_button(if saved{"★"}else{"☆"}).clicked(){star=Some(id.clone());}
+                    let r=ui.add(egui::Label::new(crate::i18n::t(d.name)).sense(Sense::click_and_drag()));
+                    if r.double_clicked(){apply=Some(id.clone());}
+                    if r.drag_started(){crate::panels::start_drag_effect(ui,d.id);}
+                });
+            }
+        });
+        if let Some(id)=star{if let Err(e)=app.session.execute("effects.toggleFavorite",json!({"effect":id})){app.ui.status=e.to_string();}}
+        if let Some(id)=apply{if let Err(e)=app.session.execute("effects.apply",json!({"effect":id})){app.ui.status=e.to_string();}}
+        return;
+    }
     // wide panel: the tree on the left, the Color Grading Presets thumbnail grid on the right
     let grid_area = (body.width() > 640.0).then(|| Rect::from_min_max(pos2(body.min.x + 300.0, body.min.y), body.max));
     let body = match grid_area {
@@ -47,6 +79,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut apply: Option<String> = None;
     let mut lumetri_apply: Option<String> = None;
     let mut set_default: Option<String> = None;
+    let mut favorite: Option<String> = None;
     let mut preset_action: Option<(String, String)> = None;
     egui::ScrollArea::vertical().id_salt("fx-scroll").auto_shrink([false, false]).show(&mut bui, |ui| {
         for &top in tops {
@@ -126,7 +159,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     }
                     ui.painter().text(pos2(x, r.center().y), Align2::LEFT_CENTER, crate::i18n::t(d.name), Tokens::ui(12.0), t.text);
                     // badges: accelerated / 32-bit / YUV
-                    let mut bx = r.max.x - 8.0;
+                    let star=Rect::from_center_size(pos2(r.max.x-12.0,r.center().y),vec2(20.0,20.0));
+                    let saved=app.session.prefs.favorite_effects.iter().any(|v|v==d.id);
+                    let sr=ui.interact(star,egui::Id::unique(("favorite-effect",d.id)),Sense::click());
+                    ui.painter().text(star.center(),Align2::CENTER_CENTER,if saved{"★"}else{"☆"},Tokens::ui(13.0),if saved{t.accent}else{t.text_dim});
+                    if sr.on_hover_text("Toggle favorite").clicked(){favorite=Some(d.id.to_string());}
+                    let mut bx = r.max.x - 25.0;
                     for (on, label) in [(d.yuv, "YUV"), (d.float32, "32"), (d.accelerated, "⚡")] {
                         if on {
                             let br = Rect::from_min_size(pos2(bx - 22.0, r.min.y + 3.0), vec2(20.0, 14.0));
@@ -167,6 +205,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     {
         app.ui.status = e.to_string();
     }
+    if let Some(id)=favorite{if let Err(e)=app.session.execute("effects.toggleFavorite",json!({"effect":id})){app.ui.status=e.to_string();}}
     if let Some(id) = apply {
         let r = app.session.execute("effects.apply", json!({"effect": id}));
         if let Err(e) = r {

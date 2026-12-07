@@ -76,7 +76,17 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         x += g.size().x + 22.0;
     }
-    let body = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 32.0), rect.max);
+    let row=Rect::from_min_size(pos2(rect.min.x+PAD,rect.min.y+29.0),vec2((rect.width()-2.0*PAD).max(1.0),26.0));
+    let mut quick=ui.new_child(egui::UiBuilder::new().max_rect(row).id_salt("personal-audio-tools"));
+    quick.horizontal(|ui|{
+        if ui.add_enabled(!items.is_empty(),egui::Button::new("Crisp voice")).clicked(){
+            cx.run("essentialSound.applyPreset",json!({"type":"dialogue","preset":"Crisp Voice"}));
+        }
+        if ui.add_enabled(!items.is_empty(),egui::Button::new("Match reference")).clicked(){
+            ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-reference-loudness"),true));
+        }
+    });
+    let body = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 58.0), rect.max);
     if tab == "Browse" {
         browse(ui, &mut cx, body, &presets, &items);
     } else {
@@ -104,6 +114,32 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
+/// Reference selection is explicit; no change to the reference clip.
+pub fn reference_window(app:&mut FilmcraftApp,ctx:&egui::Context){
+    let id=egui::Id::unique("personal-reference-loudness");
+    let mut open=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
+    if !open{return;}
+    let mut reference=ctx.data(|d|d.get_temp::<u64>(id.with("clip"))).unwrap_or(0);
+    let targets=filmcraft_engine::essential_sound::targets(&app.session,&Value::Null);
+    let candidates:Vec<_>=app.session.active_sequence().map(|q|q.audio_tracks.iter().flat_map(|t|&t.items)
+        .filter(|i|!targets.contains(&i.id)).map(|i|(i.id.0,i.name.clone())).collect()).unwrap_or_default();
+    if !candidates.iter().any(|(i,_)|*i==reference){reference=candidates.first().map(|(i,_)|*i).unwrap_or(0);}
+    let mut apply=false;
+    egui::Window::new("Match reference loudness").id(id.with("window")).open(&mut open).show(ctx,|ui|{
+        ui.label("Select your target clips, then choose another audio clip as the reference.");
+        egui::ComboBox::from_id_salt("reference-audio").selected_text(candidates.iter().find(|(i,_)|*i==reference).map(|(_,n)|n.as_str()).unwrap_or("No reference")).show_ui(ui,|ui|{
+            for (i,n) in &candidates{ui.selectable_value(&mut reference,*i,n);}
+        });
+        ui.label("Matches measured integrated loudness, not the reference's voice, EQ or compression.");
+        apply=ui.add_enabled(reference!=0&&!targets.is_empty(),egui::Button::new("Measure and match")).clicked();
+    });
+    if apply{
+        match app.session.execute("essentialSound.matchReference",json!({"reference":reference,"clips":targets.iter().map(|i|i.0).collect::<Vec<_>>()})){
+            Ok(_)=>open=false,Err(e)=>app.ui.status=e.to_string(),
+        }
+    }
+    ctx.data_mut(|d|{d.insert_temp(id,open);d.insert_temp(id.with("clip"),reference);});
+}
 // ------------------------------------------------------------------------------------- browse
 
 fn browse(ui: &mut egui::Ui, cx: &mut Ctx, rect: Rect, presets: &[es::Preset], items: &[TrackItem]) {

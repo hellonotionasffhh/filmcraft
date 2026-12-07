@@ -3618,6 +3618,33 @@ fn build() -> Vec<CommandSpec> {
             s,
             &json!({"side": "next", "ripple": false})
         )),
+        cmd!("timeline.splitCut","J / L Cut",["Sequence"],None,r#"{"kind":"J|L","frames":n?}"#,has_seq,|s,p|{
+            let cmd="timeline.splitCut";
+            let kind=str_p(p,"kind").unwrap_or("J");
+            if !matches!(kind,"J"|"L"){return Err(bad(cmd,"Choose J or L"));}
+            let frames=u64_p(p,"frames").unwrap_or(6).clamp(1,120) as i64;
+            let delta=s.sequence_rate().tick_of(if kind=="J"{-frames}else{frames});
+            let seq=s.active_sequence().ok_or(EngineError::NoSequence)?;
+            let ph=s.playhead();
+            let pair=seq.video_tracks.iter().filter(|t|!t.locked&&t.enabled).flat_map(|t|t.items.windows(2))
+                .filter(|w|w[0].enabled&&w[1].enabled&&w[0].end()==w[1].start&&w[0].link.is_some()&&w[1].link.is_some())
+                .filter(|w|s.state.selection.is_empty()||s.state.selection.contains(&w[0].id)||s.state.selection.contains(&w[1].id))
+                .min_by_key(|w|(w[0].end()-ph).0.unsigned_abs())
+                .ok_or_else(||bad(cmd,"Select an adjacent linked video edit"))?;
+            let cut=pair[0].end();
+            let (l,r)=(pair[0].link,pair[1].link);
+            let pairs:Vec<_>=seq.audio_tracks.iter().filter(|t|!t.locked).flat_map(|t|t.items.windows(2))
+                .filter(|w|w[0].link==l&&w[1].link==r&&w[0].end()==cut&&w[1].start==cut)
+                .map(|w|(w[0].id,w[1].id)).collect();
+            if pairs.is_empty(){return Err(bad(cmd,"No aligned linked audio cut"));}
+            let applied=s.edit_sequence(if kind=="J"{"J Cut"}else{"L Cut"},|q,ctx,_|{
+                let d=clamp_roll_linked(q,&pairs,delta,ctx)?;
+                if d==Tick::ZERO{return Err(bad(cmd,"Insufficient source handles"));}
+                for (l,r) in &pairs{edit::roll(q,*l,*r,d,ctx)?;}
+                Ok(d)
+            })?;
+            Ok(json!({"kind":kind,"delta":applied.0,"audioPairs":pairs.len()}))
+        }),
         cmd!("timeline.roll", "Rolling Edit", [], None, r#"{"left":id,"right":id,"delta":ticks|"deltaFrames":i64,"followLinks"?:bool}"#, has_seq, |s, p| {
             let (l, r) = (
                 clip_p(p, "left").ok_or_else(|| bad("timeline.roll", "need `left`"))?,
@@ -3778,6 +3805,15 @@ fn build() -> Vec<CommandSpec> {
             Ok(Value::Null)
         }),
         // ================= Effects =================
+        cmd!("effects.toggleFavorite","Toggle Favorite Effect",[],None,r#"{"effect":str}"#,always,|s,p|{
+            let id=resolve_effect_name(s,p,str_p(p,"effect").unwrap_or("")).ok_or_else(||bad("effects.toggleFavorite","Unknown effect"))?.id.to_string();
+            let mut prefs=s.prefs.clone();
+            let favorite=!prefs.favorite_effects.contains(&id);
+            prefs.favorite_effects.retain(|v|v!=&id);
+            if favorite{prefs.favorite_effects.push(id.clone());}
+            s.set_prefs(prefs).map_err(|e|EngineError::Other(e.to_string()))?;
+            Ok(json!({"effect":id,"favorite":favorite}))
+        }),
         cmd!("effects.apply", "Apply Effect", [], None, r#"{"clips":[id]?,"effect":"gaussian_blur|Gaussian Blur|…"}"#, has_seq, |s, p| {
             let name = str_p(p, "effect").ok_or_else(|| bad("effects.apply", "need `effect`"))?;
             let def = resolve_effect_name(s, p, name).ok_or_else(|| bad("effects.apply", format!("unknown effect `{name}`")))?;
@@ -3787,7 +3823,9 @@ fn build() -> Vec<CommandSpec> {
             if matches!(def.kind, filmcraft_project::EffectKind::VideoTransition | filmcraft_project::EffectKind::AudioTransition) {
                 let mut q = p.clone();
                 q["effect"] = json!(def.id);
-                return apply_transition(s, &q, if def.kind == filmcraft_project::EffectKind::VideoTransition { TrackKind::Video } else { TrackKind::Audio });
+                let result=apply_transition(s, &q, if def.kind == filmcraft_project::EffectKind::VideoTransition { TrackKind::Video } else { TrackKind::Audio });
+                if result.is_ok(){remember_effect(s,def.id);}
+                return result;
             }
             let clips = clips_p(s, p);
             if clips.is_empty() {
@@ -3837,6 +3875,7 @@ fn build() -> Vec<CommandSpec> {
                 }
                 Ok(applied)
             })?;
+            remember_effect(s,def.id);
             Ok(json!({"applied": applied}))
         }),
         cmd!("effects.remove", "Remove Effect", [], None, r#"{"clip":id,"index":n}"#, has_seq, |s, p| {
@@ -5607,4 +5646,11 @@ fn auto_save_dir(s: &Session) -> std::path::PathBuf {
 
 fn auto_save_name(s: &Session) -> String {
     s.path.as_deref().and_then(|p| std::path::Path::new(p).file_stem()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| s.project.name.clone())
+}
+
+/// Store successful uses only. A preferences write failure must not undo a completed edit.
+fn remember_effect(s:&mut Session,id:&str){
+    if s.prefs.recent_effects.first().is_some_and(|v|v==id){return;}
+    let mut p=s.prefs.clone();p.recent_effects.retain(|v|v!=id);p.recent_effects.insert(0,id.to_string());p.recent_effects.truncate(40);
+    let _=s.set_prefs(p);
 }

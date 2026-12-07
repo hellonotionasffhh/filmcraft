@@ -287,6 +287,25 @@ pub fn clip_loudness(item: &TrackItem, sr: u32, sources: &dyn SourceProvider) ->
     Some(meter.integrated()).filter(|v| v.is_finite())
 }
 
+/// Measure a reference timeline clip, then match selected audio to the measured LUFS.
+fn match_reference(s:&mut Session,p:&Value)->Result<Value>{
+    let cmd="essentialSound.matchReference";
+    let reference=p.get("reference").and_then(Value::as_u64).map(ClipId).ok_or_else(||bad(cmd,"Choose a reference audio clip"))?;
+    let ids:Vec<_>=targets(s,p).into_iter().filter(|id|*id!=reference).collect();
+    if ids.is_empty(){return Err(bad(cmd,"Select target audio other than the reference"));}
+    let seq=s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let it=seq.audio_tracks.iter().flat_map(|t|&t.items).find(|i|i.id==reference).ok_or_else(||bad(cmd,"Reference must be an audio clip in this sequence"))?;
+    let sr=seq.settings.sample_rate.max(1);
+    let provider=s.media.provider(s.project.clone(),s.services.clone());
+    let lufs=clip_loudness(it,sr,&provider).ok_or_else(||bad(cmd,"Reference is silent or unavailable"))?;
+    let clip_ids=ids.iter().map(|id|id.0).collect::<Vec<_>>();
+    s.edit_group("Match Reference Loudness",|s|{
+        let untyped:Vec<_>=ids.iter().filter(|id|s.active_sequence().and_then(|q|q.find_item(**id)).is_some_and(|(_,i)|i.essential.is_none())).map(|id|id.0).collect();
+        if !untyped.is_empty(){s.execute("essentialSound.setType",json!({"clips":untyped,"type":"dialogue"}))?;}
+        let result=auto_match(s,&json!({"clips":clip_ids,"target":lufs}))?;
+        Ok(json!({"reference":reference.0,"referenceLufs":lufs,"matches":result}))
+    })
+}
 fn auto_match(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "essentialSound.autoMatch";
     let clips = targets(s, p);
@@ -474,6 +493,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         spec("essentialSound.savePreset", "Save Sound Preset", r#"{"clips":[id]?,"name":str}"#, has_seq, save_preset, true),
         spec("essentialSound.deletePreset", "Delete Sound Preset", r#"{"name":str,"type":"dialogue|music|sfx|ambience"?}"#, always, delete_preset, true),
+        spec("essentialSound.matchReference","Match Reference Loudness",r#"{"reference":id,"clips":[id]?}"#,has_seq,match_reference,true),
         spec("essentialSound.autoMatch", "Auto-Match Loudness", r#"{"clips":[id]?,"target":lufs?}"#, has_seq, auto_match, true),
         spec("essentialSound.generateDucking", "Generate Ducking Keyframes", r#"{"clips":[id]?}"#, has_seq, generate_ducking, true),
     ]

@@ -188,6 +188,8 @@ pub struct Preferences {
     pub timeline: settings::TimelinePrefs,
     pub trim: TrimPrefs,
     pub essential_sound: EssentialSoundPrefs,
+    pub favorite_effects: Vec<String>,
+    pub recent_effects: Vec<String>,
     pub guides: GuidePrefs,
     /// Voice-Over Record Settings (timeline track header ▸ right-click the microphone).
     pub voice_over: crate::voiceover::VoiceOverPrefs,
@@ -223,6 +225,8 @@ impl Default for Preferences {
             timeline: Default::default(),
             trim: Default::default(),
             essential_sound: Default::default(),
+            favorite_effects: Vec::new(),
+            recent_effects: Vec::new(),
             guides: Default::default(),
             voice_over: Default::default(),
             project_panel: Default::default(),
