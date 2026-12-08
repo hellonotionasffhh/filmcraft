@@ -671,14 +671,14 @@ pub fn builtin_presets() -> Vec<Preset> {
             s.repair.dehum = Slot::at(5.0);
             s.clarity.dynamics = Slot::at(3.0);
         }),
-        mk(Dialogue,"Crisp Voice",&|s|{
-            s.repair.noise=Slot::at(3.0);
-            s.repair.rumble=Slot::at(4.0);
-            s.repair.deess=Slot::at(3.0);
-            s.clarity.dynamics=Slot::at(5.0);
-            s.clarity.eq=Slot::at(5.0);
-            s.clarity.eq_preset="Presence Lift".into();
-            s.clarity.enhance=Slot::at(4.0);
+        mk(Dialogue, "Crisp Voice", &|s| {
+            // Presence, not another round of broadband compression. Separately
+            // enable Repair → Reduce Noise when the recording actually needs it.
+            s.repair.rumble = Slot::at(2.0);
+            s.repair.deess = Slot::at(1.5);
+            s.clarity.eq = Slot::at(8.0);
+            s.clarity.eq_preset = "Presence Lift".into();
+            s.clarity.enhance = Slot::at(6.5);
         }),
         mk(Dialogue, "Podcast Voice", &|s| {
             s.repair.rumble = Slot::at(5.0);

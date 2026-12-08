@@ -8,7 +8,7 @@
 //! the selection marks In/Out and can be extracted or lifted (`transcript.*` commands).
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
-use filmcraft_project::{CaptionAlign, CaptionAnchor, CaptionFormat};
+use filmcraft_project::{CaptionAlign, CaptionAnchor, CaptionFormat, CaptionStyle};
 use filmcraft_time::{TimeDisplay, format_time};
 use serde_json::{Value, json};
 
@@ -38,7 +38,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let w = text_w + 16.0;
         let r = Rect::from_min_size(pos2(x, rect.min.y + 4.0), vec2(w, 24.0));
         let resp = ui.interact(r, egui::Id::unique(("text-tab", tab)), Sense::click());
-        let active = app.ui.text_tab == tab;
+        let active = app.ui.text_tab == tab || (tab == "Captions" && app.ui.text_tab == "Caption settings");
         ui.painter().text(
             pos2(r.min.x, r.center().y),
             Align2::LEFT_CENTER,
@@ -58,6 +58,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let body = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 34.0), rect.max);
     match app.ui.text_tab.as_str() {
         "Captions" => captions(app, ui, body),
+        "Caption settings" => caption_settings(app, ui, body),
         "Transcript" => transcript(app, ui, body),
         "Smart Edit" => smart_edit(app, ui, body),
         _ => graphics(app, ui, body),
@@ -82,6 +83,13 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         crate::dock::placeholder(ui, rect, &t, tl!("Open a sequence to work with captions"));
         return;
     };
+    let mut header = ui.new_child(egui::UiBuilder::new()
+        .max_rect(Rect::from_min_size(rect.min + vec2(8.0, 0.0), vec2(rect.width() - 16.0, 24.0)))
+        .id_salt("captions-view-setup"));
+    let setup = header.small_button("Caption settings");
+    app.auto.add("text.captions.captionSettings", setup.rect, "Caption settings");
+    if setup.clicked() { app.ui.text_tab = "Caption settings".into(); }
+    let rect = Rect::from_min_max(rect.min + vec2(0.0, 24.0), rect.max);
     let mut actions: Vec<(String, Value)> = Vec::new();
     if seq.caption_tracks.is_empty() {
         let c = rect.center();
@@ -601,18 +609,19 @@ fn selected_caption_appearance(
         return;
     }
     let label = if mixed_fonts { "Mixed fonts" } else { &base.font };
-    let r = egui::ComboBox::from_id_salt("cap-cue-font").width(ui.available_width().max(80.0) - 8.0)
-        .selected_text(label).show_ui(ui, |ui| {
+    let r = crate::legacy_dropdown::Dropdown::from_id_salt("cap-cue-font").width(ui.available_width().max(80.0) - 8.0)
+        .selected_text(label).show_search_ui(ui, |ui, query, search| {
+            app.auto.add("properties.caption.style.font.search", search.rect, "Search fonts");
             if !filmcraft_text::fonts::system_scanned() {
                 filmcraft_text::fonts::scan_system();
             }
-            for (font, _) in filmcraft_text::families().into_iter().filter(|(font, _)| !font.starts_with('.')) {
+            for (font, _) in filmcraft_text::families().into_iter().filter(|(font, _)| !font.starts_with('.') && crate::legacy_dropdown::font_matches(font, query)) {
                 let r = ui.selectable_label(!mixed_fonts && font.eq_ignore_ascii_case(&base.font), &font);
                 let visible = r.rect.intersect(ui.clip_rect());
                 if visible.is_positive() {
                     app.auto.add(&format!("properties.caption.style.font.option.{font}"), visible, &font);
                 }
-                if r.clicked() { set("font", json!(font)); }
+                if r.clicked() { set("font", json!(font)); ui.close(); }
             }
         });
     app.auto.add("properties.caption.style.font", r.response.rect, "Selected captions font");
@@ -682,6 +691,31 @@ fn reading_order(ui: &mut egui::Ui, text: &str, id: egui::Id) -> egui::Response 
     resp.on_hover_cursor(egui::CursorIcon::Text)
 }
 
+fn selected_transcript_items(app: &FilmcraftApp) -> Vec<u64> {
+    let mut items: Vec<_> = app.session.active_sequence().into_iter()
+        .flat_map(|q| app.session.state.selection.iter().filter_map(|id| q.find_item(*id)))
+        .filter(|(_, item)| item.enabled)
+        .filter_map(|(_, item)| app.session.project.resolve_media(item.item).map(|(root, _, _)| root))
+        .filter(|item| app.session.project.source_streams(*item).1)
+        .map(|item| item.0)
+        .collect();
+    items.sort_unstable();
+    items.dedup();
+    items
+}
+
+#[derive(Clone)]
+struct TranscriptWordEdit {
+    revision: u64,
+    sequence: Option<filmcraft_project::ItemId>,
+    index: usize,
+    text: String,
+    mode: &'static str,
+    adjust_timing: bool,
+    start_seconds: f64,
+    end_seconds: f64,
+}
+
 fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     if app.session.active_sequence().is_none() {
@@ -689,6 +723,7 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         return;
     }
     let mut actions: Vec<(String, Value)> = Vec::new();
+    let selection = selected_transcript_items(app);
     let content = app.transcript_cache.content(&app.session);
     let words = &content.words;
     if words.is_empty() {
@@ -698,7 +733,7 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         let c = rect.center();
         icons::paint(ui.painter(), Rect::from_center_size(c - vec2(0.0, 70.0), vec2(40.0, 40.0)), Icon::Captions, t.text_dim);
-        ui.painter().text(c - vec2(0.0, 30.0), Align2::CENTER_CENTER, tl!("Transcribe sequence"), Tokens::semibold(16.0), t.text);
+        ui.painter().text(c - vec2(0.0, 30.0), Align2::CENTER_CENTER, tl!("Transcribe"), Tokens::semibold(16.0), t.text);
         let available = filmcraft_speech_available(app);
         let note = if available {
             tl!("Speech-to-text turns the dialogue into editable text.")
@@ -716,7 +751,7 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             (true, false) => t.accent,
         };
         ui.painter().rect_filled(r, 13.0, fill);
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, tl!("Transcribe"), Tokens::semibold(12.0), if available { Color32::WHITE } else { t.text_dim });
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, tl!("Transcribe entire sequence"), Tokens::semibold(12.0), if available { Color32::WHITE } else { t.text_dim });
         app.auto.add("text.transcript.generate", r, "Transcribe");
         if let Some(e) = app.auto.elements.last_mut() {
             e.enabled = Some(available);
@@ -731,6 +766,11 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let mut low_memory = app.session.prefs.media_analysis.whisper_low_memory;
         let mut low_memory_changed = false;
         child.horizontal_wrapped(|ui| {
+            let selected = ui.add_enabled(available && !selection.is_empty(), egui::Button::new("Transcribe selected clip"));
+            app.auto.add("text.transcript.generateSelected", selected.rect, "Transcribe selected clip");
+            if selected.on_hover_text("Transcribes the selected recording. Only its used section appears in this sequence.").clicked() {
+                actions.push(("transcript.generateBackground".into(), json!({"items":selection,"onlyMissing":true,"threads":speech_threads(ui)})));
+            }
             if ui.button(format!("Download {model}")).on_hover_text("Download the selected speech model once for offline use").clicked() {
                 actions.push(("transcript.downloadBackground".into(),json!({"model":model})));
             }
@@ -788,22 +828,90 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             if cmd == "transcript.removeFillers" {
                 ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-filter-open"),true));
             } else if cmd == "transcript.createCaptions" {
-                ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-caption-open"),true));
+                app.ui.text_tab = "Caption settings".into();
             } else { actions.push((cmd.into(), params)); }
         }
         x += 28.0;
     }
 
     let mut tools_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(rect.min.x+8.0,bar.max.y+2.0),vec2(rect.width()-16.0,28.0))).id_salt("transcript-review-tools"));
-    tools_ui.horizontal(|ui| {
+    let edit_id = egui::Id::unique("transcript-word-edit");
+    let mut editor = ui.data(|d| d.get_temp::<TranscriptWordEdit>(edit_id))
+        .filter(|editor| editor.revision == app.session.revision && editor.sequence == app.session.state.active_sequence && editor.index < words.len());
+    tools_ui.horizontal_wrapped(|ui| {
         if ui.button("Filters").clicked() { ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-filter-open"),true)); }
         let response = ui.button("Caption settings");
         app.auto.add("text.transcript.captionSettings", response.rect, "Caption settings");
-        if response.clicked() { ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-caption-open"),true)); }
+        if response.clicked() { app.ui.text_tab = "Caption settings".into(); }
+        let response = ui.add_enabled(sel.is_some_and(|(a,b)| a == b), egui::Button::new("Edit word"));
+        app.auto.add("text.transcript.editWord", response.rect, "Edit selected transcript word");
+        if response.clicked() && let Some((i, _)) = sel {
+            editor = Some(TranscriptWordEdit { revision: app.session.revision, sequence: app.session.state.active_sequence, index: i, text: words[i].text.clone(), mode: "replace",
+                adjust_timing: false, start_seconds: words[i].start.0 as f64 / filmcraft_time::TICKS_PER_SECOND as f64, end_seconds: words[i].end.0 as f64 / filmcraft_time::TICKS_PER_SECOND as f64 });
+        }
+        let response = ui.add_enabled(filmcraft_speech_available(app), egui::Button::new("Transcribe sequence"));
+        if response.clicked() {
+            actions.push(("transcript.generateBackground".into(), json!({"sequence":true,"onlyMissing":true,"threads":speech_threads(ui)})));
+        }
+        let response = ui.add_enabled(filmcraft_speech_available(app) && !selection.is_empty(), egui::Button::new("Transcribe selected clip"));
+        app.auto.add("text.transcript.generateSelected", response.rect, "Transcribe selected clip");
+        if response.clicked() {
+            actions.push(("transcript.generateBackground".into(), json!({"items":selection,"onlyMissing":true,"threads":speech_threads(ui)})));
+        }
     });
+    let mut footer = tools_ui.min_rect().max.y.max(bar.max.y + 28.0);
+    if let Some(draft) = &mut editor {
+        tools_ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("transcript-word-edit-mode")
+                .selected_text(match draft.mode { "before" => "Insert before", "after" => "Insert after", _ => "Correct word" })
+                .show_ui(ui, |ui| {
+                    for (mode, label) in [("replace", "Correct word"), ("before", "Insert before"), ("after", "Insert after")] {
+                        if ui.selectable_value(&mut draft.mode, mode, label).changed() {
+                            draft.text = if mode == "replace" { words[draft.index].text.clone() } else { String::new() };
+                        }
+                    }
+                });
+            let field = ui.add(egui::TextEdit::singleline(&mut draft.text).desired_width(ui.available_width().min(210.0)));
+            app.auto.add("text.transcript.wordEdit.input", field.rect, "Transcript text");
+        });
+        if draft.mode == "replace" {
+            tools_ui.checkbox(&mut draft.adjust_timing, "Adjust timing");
+            if draft.adjust_timing {
+                tools_ui.horizontal_wrapped(|ui| {
+                    let ph = app.session.playhead().0 as f64 / filmcraft_time::TICKS_PER_SECOND as f64;
+                    ui.add(egui::DragValue::new(&mut draft.start_seconds).speed(0.01).fixed_decimals(3).prefix("Start: ").suffix(" s"));
+                    if ui.button("Start at playhead").clicked() { draft.start_seconds = ph; }
+                    ui.add(egui::DragValue::new(&mut draft.end_seconds).speed(0.01).fixed_decimals(3).prefix("End: ").suffix(" s"));
+                    if ui.button("End at playhead").clicked() { draft.end_seconds = ph; }
+                });
+            }
+        }
+        let mut close = false;
+        tools_ui.horizontal_wrapped(|ui| {
+            let apply = ui.button("Apply text edit");
+            app.auto.add("text.transcript.wordEdit.apply", apply.rect, "Apply transcript text edit");
+            if apply.clicked() {
+                let mut params = json!({"revision":draft.revision,"index":draft.index,"text":draft.text,"mode":draft.mode});
+                if draft.adjust_timing && draft.mode == "replace" {
+                    params["startSeconds"] = json!(draft.start_seconds);
+                    params["endSeconds"] = json!(draft.end_seconds);
+                }
+                match app.session.execute("transcript.editWord", params) {
+                    Ok(_) => { close = true; app.ui.transcript_sel = None; }
+                    Err(error) => { app.ui.status = error.to_string(); }
+                }
+            }
+            close |= ui.button("Cancel").clicked();
+        });
+        tools_ui.label("Your source audio and cuts stay unchanged. Rebuild captions from the corrected transcript if needed.");
+        if close { editor = None; }
+        footer = tools_ui.min_rect().max.y;
+    }
+    ui.data_mut(|d| if let Some(draft) = editor { d.insert_temp(edit_id, draft); } else { d.remove::<TranscriptWordEdit>(edit_id); });
 
     // ---- paragraphs of words
-    let list = Rect::from_min_max(pos2(rect.min.x + 6.0, bar.max.y + 34.0), pos2(rect.max.x - 6.0, rect.max.y - 4.0));
+    let list = Rect::from_min_max(pos2(rect.min.x + 6.0, (footer + 6.0).min(rect.max.y)), pos2(rect.max.x - 6.0, rect.max.y - 4.0));
+    if list.height() < 14.0 { run(app, ui, actions); return; }
     ui.painter().rect_filled(list, 3.0, t.app_bg);
     let ph = app.session.playhead();
     let current = filmcraft_edit::transcript::word_at(words, ph);
@@ -879,10 +987,14 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let speech = filmcraft_speech_available(app);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(10.0)).id_salt("personal-smart-edit"));
     let mut apply = false;
+    let has_words=!app.transcript_cache.content(&app.session).words.is_empty();
+    let has_audio=!filmcraft_engine::essential_sound::targets(&app.session,&Value::Null).is_empty();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
         ui.heading("Smart Edit");
         if ui.button("Compare takes").clicked(){ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-takes-open"),true));}
-        if ui.button("Fast Auto Cut — no transcription").clicked(){ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-silence-open"),true));}
+        let fast=ui.button("Fast Auto Cut — no transcription");
+        app.auto.add("text.fastAutoCut.open",fast.rect,"Fast Auto Cut");
+        if fast.clicked(){ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-silence-open"),true));}
         ui.label("Create a reversible rough cut in one step.");
         ui.separator();
         ui.add_enabled(speech, egui::Checkbox::new(&mut options.transcribe, "Transcribe missing English dialogue"));
@@ -892,7 +1004,7 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.checkbox(&mut options.pauses, "Remove long pauses");
         ui.checkbox(&mut options.fillers, "Remove filler words");
         if options.pauses {
-            ui.add(egui::Slider::new(&mut options.minimum, 0.2..=3.0).text("Minimum pause (s)"));
+            ui.add(egui::Slider::new(&mut options.minimum, 0.04..=3.0).text("Minimum pause (s)"));
             ui.add(egui::Slider::new(&mut options.padding, 0.0..=0.5).text("Keep each side (s)"));
         }
         ui.separator();
@@ -903,9 +1015,19 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.checkbox(&mut options.loudness, "Auto-match dialogue loudness");
         ui.add_space(8.0);
         ui.label("Original media is unchanged. One Undo reverses the whole edit.");
-        let resp = ui.button("Apply Smart Edit");
+        let needs_words=options.pauses||options.fillers||options.captions;
+        let reason=if (options.voice||options.loudness)&&!has_audio {
+            Some("Select an audio clip before enabling voice enhancement or loudness.")
+        } else if needs_words&&!has_words&&!(speech&&options.transcribe) {
+            Some("Transcribe or import the dialogue first. For silence only, use Fast Auto Cut above.")
+        } else if !needs_words&&!options.voice&&!options.loudness&&!(speech&&options.transcribe) {
+            Some("Choose at least one Smart Edit action.")
+        } else {None};
+        if let Some(reason)=reason {ui.label(reason);}
+        let resp = ui.add_enabled(reason.is_none(),egui::Button::new("Apply Smart Edit"));
         app.auto.add("text.smartEdit.apply", resp.rect, "Apply Smart Edit");
         apply = resp.clicked();
+        if let Some(error)=ui.data(|d|d.get_temp::<Option<String>>(key.with("error"))).flatten() {ui.label(error);}
     });
     ui.data_mut(|d| d.insert_temp(key, options.clone()));
     if apply {
@@ -913,9 +1035,15 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             "fillers": options.fillers, "captions": options.captions, "voice": options.voice,
             "loudness": options.loudness, "minSeconds": options.minimum, "keepSeconds": options.padding});
         if speech && options.transcribe {
-            run(app,ui,vec![("transcript.generateBackground".into(),json!({"sequence":true,"onlyMissing":true,"language":"en","diarize":false,"threads":speech_threads(ui),"smartEdit":p}))]);
+            let result=crate::menus::invoke(app,ui.ctx(),"transcript.generateBackground",json!({"sequence":true,"onlyMissing":true,"language":"en","diarize":false,"threads":speech_threads(ui),"smartEdit":p}));
+            let notice=result.err();
+            if let Some(e)=&notice {app.ui.status=e.clone();}
+            ui.data_mut(|d|d.insert_temp(key.with("error"),notice));
         } else {
-            run(app, ui, vec![("transcript.smartEditBackground".into(), p)]);
+            let result=crate::menus::invoke(app,ui.ctx(),"transcript.smartEditBackground",p);
+            let notice=result.err();
+            if let Some(e)=&notice {app.ui.status=e.clone();}
+            ui.data_mut(|d|d.insert_temp(key.with("error"),notice));
         }
     }
 }
@@ -934,11 +1062,20 @@ struct CaptionSettings { chars:usize,words:usize,lines:usize,min:f64,max:f64,gap
 impl Default for CaptionSettings {
     fn default()->Self {Self{chars:28,words:7,lines:1,min:0.6,max:3.0,gap:1}}
 }
-#[derive(Clone,Default)]
+#[derive(Clone)]
 struct CaptionReview {
     settings:CaptionSettings, cached:Option<(u64,u64,CaptionSettings)>,
     replace_track:Option<(u64, u64)>,
-    blocks:std::sync::Arc<Vec<filmcraft_edit::transcript::CaptionBlock>>
+    blocks:std::sync::Arc<Vec<filmcraft_edit::transcript::CaptionBlock>>,
+    new_style: CaptionStyle,
+    preview_style: CaptionStyle,
+}
+impl Default for CaptionReview {
+    fn default() -> Self {
+        let style = CaptionStyle { background: false, ..Default::default() };
+        Self { settings: Default::default(), cached: None, replace_track: None, blocks: Default::default(),
+            new_style: style.clone(), preview_style: style }
+    }
 }
 fn caption_rules(o:&CaptionSettings)->filmcraft_edit::transcript::CaptionRules {
     filmcraft_edit::transcript::CaptionRules{max_chars:o.chars,lines:o.lines,
@@ -969,7 +1106,7 @@ fn take_review_window(app:&mut FilmcraftApp,ctx:&egui::Context) {
         review.revision=Some(revision);review.sequence=sequence;review.selected_media=selection;
     }
     let mut preview=None;
-    let mut assemble=false;
+    let mut assemble=None;
     egui::Window::new("Smart Take Comparison").id(id.with("window")).open(&mut open).default_width(440.0).show(ctx,|ui|{
         ui.label("Transcribe your recordings first. Select them in Project, or place them in the sequence. Review every sentence before assembling.");
         ui.label(format!("{} sentence groups · {} with alternatives",review.groups.len(),review.groups.iter().filter(|g|g.len()>1).count()));
@@ -985,18 +1122,21 @@ fn take_review_window(app:&mut FilmcraftApp,ctx:&egui::Context) {
                         if ui.radio(review.choices[i]==Some(j),format!("Take {}",j+1)).clicked(){review.choices[i]=Some(j);}
                         if ui.small_button("Preview source").clicked(){preview=Some((take.item,take.start));}
                         ui.label(&take.text);
+                        if let Some(item)=app.session.project.item(take.item) {ui.small(&item.name);}
                     });
                 }
             }
         });
         ui.label("Creates a separate rough-cut sequence. All original recordings and your existing sequence stay intact.");
-        assemble=ui.add_enabled(review.choices.iter().any(Option::is_some),egui::Button::new("Assemble chosen takes")).clicked();
+        let any=review.choices.iter().any(Option::is_some);
+        if ui.add_enabled(any,egui::Button::new("Assemble chosen takes")).clicked() {assemble=Some(false);}
+        if ui.add_enabled(any,egui::Button::new("Build comparison sequence")).on_hover_text("All included takes, back-to-back within a group, with 12 seconds between groups.").clicked() {assemble=Some(true);}
     });
     if let Some((item,start))=preview {
         if let Err(e)=app.session.execute("source.open",json!({"item":item.0})).and_then(|_|app.session.execute("source.setPlayhead",json!({"time":start.0}))){app.ui.status=e.to_string();}
     }
-    if assemble {
-        match app.session.execute("transcript.assembleTakes",json!({"revision":revision,"choices":review.choices})) {
+    if let Some(review_all)=assemble {
+        match app.session.execute("transcript.assembleTakes",json!({"revision":revision,"choices":review.choices,"reviewAll":review_all})) {
             Ok(_)=>open=false,Err(e)=>app.ui.status=e.to_string(),
         }
     }
@@ -1024,9 +1164,12 @@ fn silence_review_window(app:&mut FilmcraftApp,ctx:&egui::Context){
         ui.label("Select one dialogue clip. Audio level analysis needs no Whisper model.");
         ui.checkbox(&mut opt.auto,"Automatic threshold");
         if !opt.auto {ui.add(egui::Slider::new(&mut opt.threshold,-80.0..=-15.0).text("Threshold dBFS"));}
-        ui.add(egui::Slider::new(&mut opt.min,0.2..=3.0).text("Minimum silence (s)"));
+        ui.add(egui::Slider::new(&mut opt.min,0.04..=3.0).text("Minimum silence (s)"));
         ui.add(egui::Slider::new(&mut opt.keep,0.0..=0.5).text("Keep each side (s)"));
-        analyze=ui.add_enabled(!running,egui::Button::new("Analyze audio")).clicked();
+        let button=ui.add_enabled(!running,egui::Button::new("Analyze audio"));
+        app.auto.add("text.fastAutoCut.analyze",button.rect,"Analyze audio");
+        analyze=button.clicked();
+        if let Some(error)=ui.data(|d|d.get_temp::<Option<String>>(key.with("error"))).flatten() {ui.label(error);}
         if running{ui.label("Analyzing audio — see background task progress");}
         if let Some(r)=review{
             ui.label(format!("{} proposed cuts",r.ranges.len()));
@@ -1047,8 +1190,10 @@ fn silence_review_window(app:&mut FilmcraftApp,ctx:&egui::Context){
     });
     if let Some(t)=seek{app.session.set_playhead(t);}
     if analyze{
-        if let Err(e)=app.session.execute("transcript.analyzeSilence",json!({"threshold":opt.threshold,"autoThreshold":opt.auto,"minSeconds":opt.min,"keepSeconds":opt.keep})){app.ui.status=e.to_string();}
-        else{opt.review=None;opt.checked.clear();}
+        let error=app.session.execute("transcript.analyzeSilence",json!({"threshold":opt.threshold,"autoThreshold":opt.auto,"minSeconds":opt.min,"keepSeconds":opt.keep})).err().map(|e|e.to_string());
+        if let Some(e)=&error {app.ui.status=e.clone();}
+        else {opt.review=None;opt.checked.clear();}
+        ctx.data_mut(|d|d.insert_temp(key.with("error"),error));
     }else if let Some(indices)=apply{
         if let Err(e)=app.session.execute("transcript.applySilence",json!({"indices":indices})){app.ui.status=e.to_string();}
         else{open=false;}
@@ -1115,9 +1260,20 @@ pub fn review_windows(app:&mut FilmcraftApp,ctx:&egui::Context) {
             if let Err(e)=app.session.execute("transcript.applyReviewedCuts",json!({"revision":rev,"sequence":seq.0,"ranges":ranges})){app.ui.status=e.to_string();}
         }
     }
+}
+
+fn caption_settings(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
+    use filmcraft_edit::transcript as tx;
     let cap_open=egui::Id::unique("personal-caption-open");
-    let mut open=ctx.data(|d|d.get_temp::<bool>(cap_open)).unwrap_or(false);
-    if open {
+    let ctx = ui.ctx().clone();
+    let t = app.tokens;
+    let Some(seq) = app.session.state.active_sequence else {
+        crate::dock::placeholder(ui, rect, &t, "Open a sequence to create captions");
+        return;
+    };
+    let rev = app.session.revision;
+    let rate = app.session.sequence_rate();
+    {
         let key=cap_open.with("review");
         let mut review=ctx.data(|d|d.get_temp::<CaptionReview>(key)).unwrap_or_default();
         let mut seek = None;
@@ -1128,7 +1284,29 @@ pub fn review_windows(app:&mut FilmcraftApp,ctx:&egui::Context) {
             .map(|track| (track.id.0, track.name.clone()))
             .collect();
         destination = destination.filter(|id| tracks.iter().any(|(track, _)| track == id));
-        egui::Window::new("Caption settings").id(cap_open.with("window")).open(&mut open).default_width(340.0).show(ctx, |ui| {
+        let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(8.0)).id_salt("docked-caption-settings"));
+        egui::ScrollArea::vertical().id_salt("caption-settings-scroll").show(&mut pane, |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("Back to captions").clicked() { app.ui.text_tab = "Captions".into(); }
+                ui.strong("Caption settings");
+            });
+            let chosen = tracks.iter().find(|(id, _)| Some(*id) == destination);
+            let response = egui::ComboBox::from_id_salt("caption-generation-destination")
+                .selected_text(chosen.map_or_else(|| "New caption track".into(), |(_, name)| format!("Replace {name}")))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut destination, None, "New caption track");
+                    for (id, name) in &tracks {
+                        let response = ui.selectable_value(&mut destination, Some(*id), format!("Replace {name}"));
+                        app.auto.add(&format!("text.captionReview.replaceTrack.{id}"), response.rect, "Replace caption track");
+                    }
+                });
+            app.auto.add("text.captionReview.destination", response.response.rect, "Caption destination");
+            if destination.is_some() {
+                ui.label("Replace this track's cues using the saved transcript. Track style stays; cue-specific edits are replaced. Undo restores the old cues.");
+            }
+            let response = ui.add_enabled(!review.blocks.is_empty(), egui::Button::new(if destination.is_some() { "Regenerate captions" } else { "Create captions" }));
+            app.auto.add("text.captionReview.apply", response.rect, "Apply caption settings");
+            create = response.clicked();
             let o = &mut review.settings;
             ui.add(egui::Slider::new(&mut o.chars, 10..=50).text("Characters per line"));
             ui.add(egui::Slider::new(&mut o.words, 1..=24).text("Words per caption"));
@@ -1155,35 +1333,51 @@ pub fn review_windows(app:&mut FilmcraftApp,ctx:&egui::Context) {
                     }
                 }
             });
-            let chosen = tracks.iter().find(|(id, _)| Some(*id) == destination);
-            let response = egui::ComboBox::from_id_salt("caption-generation-destination")
-                .selected_text(chosen.map_or_else(|| "New caption track".into(), |(_, name)| format!("Replace {name}")))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut destination, None, "New caption track");
-                    for (id, name) in &tracks {
-                        let response = ui.selectable_value(&mut destination, Some(*id), format!("Replace {name}"));
-                        app.auto.add(&format!("text.captionReview.replaceTrack.{id}"), response.rect, "Replace caption track");
-                    }
+            if destination.is_none() {
+                ui.collapsing("Appearance", |ui| {
+                    let style = &mut review.new_style;
+                    ui.label("Font");
+                    egui::ComboBox::from_id_salt("new-caption-font").selected_text(&style.font).show_ui(ui, |ui| {
+                        if !filmcraft_text::fonts::system_scanned() { filmcraft_text::fonts::scan_system(); }
+                        for (font, _) in filmcraft_text::families().into_iter().filter(|(font, _)| !font.starts_with('.')) {
+                            ui.selectable_value(&mut style.font, font.clone(), font);
+                        }
+                    });
+                    ui.label("Font style");
+                    egui::ComboBox::from_id_salt("new-caption-face").selected_text(&style.font_style).show_ui(ui, |ui| {
+                        let choices = filmcraft_text::families().into_iter().find(|(name, _)| name == &style.font)
+                            .map_or_else(|| vec!["Regular".into(), "SemiBold".into(), "Bold".into()], |(_, faces)| faces);
+                        for face in choices { ui.selectable_value(&mut style.font_style, face.clone(), face); }
+                    });
+                    ui.add(egui::Slider::new(&mut style.size, 8.0..=200.0).text("Font size"));
+                    ui.horizontal(|ui| {
+                        ui.label("Text color");
+                        let [r, g, b, a] = style.color;
+                        let mut fill = Color32::from_rgba_unmultiplied(r, g, b, a);
+                        if egui::color_picker::color_edit_button_srgba(ui, &mut fill, egui::color_picker::Alpha::OnlyBlend).changed() {
+                            style.color = fill.to_srgba_unmultiplied();
+                        }
+                    });
+                    ui.checkbox(&mut style.background, "Background box");
                 });
-            app.auto.add("text.captionReview.destination", response.response.rect, "Caption destination");
-            if destination.is_some() {
-                ui.label("Replace this track's cues using the saved transcript. Track style stays; cue-specific edits are replaced. Undo restores the old cues.");
             }
-            let response = ui.add_enabled(!review.blocks.is_empty(), egui::Button::new(if destination.is_some() { "Regenerate captions" } else { "Create captions" }));
-            app.auto.add("text.captionReview.apply", response.rect, "Apply caption settings");
-            create = response.clicked();
         });
         review.replace_track = destination.map(|track| (seq.0, track));
+        review.preview_style = destination.and_then(|track| app.session.active_sequence()?.caption_track(filmcraft_project::TrackId(track)))
+            .map_or_else(|| review.new_style.clone(), |track| track.style.clone());
+        let new_style = review.new_style.clone();
         let o=review.settings.clone();
-        ctx.data_mut(|d|{d.insert_temp(cap_open,open&&!create);d.insert_temp(key,review);});
+        ctx.data_mut(|d| d.insert_temp(key, review));
         if let Some(t)=seek {app.session.set_playhead(t);}
         if create {
             let mut params = json!({"maxChars":o.chars,"maxWords":o.words,"lines":o.lines,"minSeconds":o.min,"maxSeconds":o.max.max(o.min),"gapFrames":o.gap});
             if let Some(track) = destination {
                 params["replaceTrack"] = json!(track);
             }
+            if destination.is_none() { params["newStyle"] = json!(new_style); }
             match app.session.execute("transcript.createCaptions", params) {
                 Ok(value) => {
+                    app.ui.text_tab = "Captions".into();
                     let count = value["captions"].as_u64().unwrap_or(0);
                     let verb = if destination.is_some() { "Regenerated" } else { "Created" };
                     app.ui.status = format!("{verb} {count} captions from the saved transcript");
@@ -1196,7 +1390,7 @@ pub fn review_windows(app:&mut FilmcraftApp,ctx:&egui::Context) {
                 }
                 Err(e) => {
                     app.ui.status = e.to_string();
-                    ctx.data_mut(|d| d.insert_temp(cap_open, true));
+
                 }
             }
         }
@@ -1236,20 +1430,54 @@ pub fn caption_transform_overlay(app:&mut FilmcraftApp,ui:&egui::Ui,pic:Rect){
     }
 }
 
+#[derive(Clone)]
+struct CaptionPreviewTexture {
+    key: (u64, u64, usize, usize, usize, CaptionSettings, CaptionStyle),
+    texture: egui::TextureHandle,
+    bounds: [f32; 4],
+}
+
 pub fn caption_review_overlay(app:&FilmcraftApp,ui:&egui::Ui,pic:Rect) {
     let id=egui::Id::unique("personal-caption-open");
-    if !ui.data(|d|d.get_temp::<bool>(id)).unwrap_or(false) {return}
+    if app.ui.text_tab != "Caption settings" || !pic.is_positive()
+        || !crate::dock::LayoutExt::is_visible(&app.ui.dock, crate::dock::PanelKind::Text) { return; }
     let Some(review)=ui.data(|d|d.get_temp::<CaptionReview>(id.with("review"))) else {return};
-    let Some((rev,seq,_))=review.cached else{return};
+    let Some((rev,seq,rules))=review.cached else{return};
     if rev!=app.session.revision || app.session.state.active_sequence.map(|i|i.0)!=Some(seq){return}
     let ph=app.session.playhead();
     let i=review.blocks.partition_point(|b|b.end<=ph);
     let Some(b)=review.blocks.get(i).filter(|b|b.start<=ph&&ph<b.end) else{return};
-    let font=Tokens::semibold((pic.height()*0.04).clamp(10.0,36.0));
-    let galley=ui.painter().layout_no_wrap(b.text.clone(),font,Color32::WHITE);
-    let pos=pos2(pic.center().x-galley.size().x*0.5,pic.max.y-pic.height()*0.12-galley.size().y);
-    ui.painter().rect_filled(Rect::from_min_size(pos,galley.size()).expand(4.0),3.0,Color32::from_black_alpha(170));
-    ui.painter().galley(pos,galley,Color32::WHITE);
+    let Some(q) = app.session.active_sequence() else { return };
+    let (w, h) = (q.settings.width.max(1), q.settings.height.max(1));
+    let scale = (640.0 / w.max(h) as f32).min(1.0);
+    let (rw, rh) = ((w as f32 * scale).round().max(1.0) as usize, (h as f32 * scale).round().max(1.0) as usize);
+    let key = (rev, seq, i, rw, rh, rules, review.preview_style.clone());
+    let cache_id = id.with("texture");
+    let mut cached = ui.data(|d| d.get_temp::<CaptionPreviewTexture>(cache_id)).filter(|entry| entry.key == key);
+    if cached.is_none() {
+        let cue = filmcraft_project::Caption {
+            id: filmcraft_project::ClipId(0), start: b.start, duration: b.end - b.start, text: b.text.clone(),
+            speaker: b.speaker.clone(), cue_id: None, style_overrides: None, settings: String::new(),
+        };
+        let Some(o) = filmcraft_captions::burn::render_caption(&cue, &review.preview_style, rw, rh) else {return};
+        let mut bytes = Vec::with_capacity(o.w * o.h * 4);
+        for pixel in o.px.chunks_exact(4) {
+            let a = pixel[3].clamp(0.0, 1.0);
+            for channel in &pixel[..3] {
+                bytes.push(if a > 0.0 { filmcraft_color::linear_to_srgb_u8((*channel / a).clamp(0.0, 1.0)) } else { 0 });
+            }
+            bytes.push((a * 255.0).round() as u8);
+        }
+        let texture = ui.ctx().load_texture("caption-style-preview", egui::ColorImage::from_rgba_unmultiplied([o.w,o.h], &bytes), egui::TextureOptions::LINEAR);
+        let preview = CaptionPreviewTexture { key, texture, bounds: [o.x as f32 / rw as f32, o.y as f32 / rh as f32, o.w as f32 / rw as f32, o.h as f32 / rh as f32] };
+        ui.data_mut(|d| d.insert_temp(cache_id, preview.clone()));
+        cached = Some(preview);
+    }
+    if let Some(preview) = cached {
+        let [x, y, w, h] = preview.bounds;
+        let dest = Rect::from_min_size(pic.min + vec2(x * pic.width(), y * pic.height()), vec2(w * pic.width(), h * pic.height()));
+        ui.painter().image(preview.texture.id(), dest, Rect::from_min_max(pos2(0.0,0.0),pos2(1.0,1.0)), Color32::WHITE);
+    }
 }
 fn speech_threads(ui:&egui::Ui)->u64 {
     ui.data(|d|d.get_temp::<u64>(egui::Id::unique("speech-cpu-threads"))).unwrap_or(2)
@@ -1282,12 +1510,13 @@ fn style_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, track_idx: us
             actions.push(("captions.setStyle".into(), json!({"track": tr.id.0, "margin": margin})));
         }
         let r =
-            crate::legacy_dropdown::Dropdown::from_id_salt(("caption-font", tr.id.0)).selected_text(&st.font).width(130.0).height(400.0).show_ui(ui, |ui| {
+            crate::legacy_dropdown::Dropdown::from_id_salt(("caption-font", tr.id.0)).selected_text(&st.font).width(130.0).height(400.0).show_search_ui(ui, |ui, query, search| {
+                app.auto.add("text.captions.style.font.search", search.rect, "Search fonts");
                 if !filmcraft_text::fonts::system_scanned() {
                     filmcraft_text::fonts::scan_system();
                 }
                 // names starting with '.' are macOS-private system faces (UI/fallback fonts, some without a space glyph)
-                for (f, _) in filmcraft_text::families().into_iter().filter(|(f, _)| !f.starts_with('.')) {
+                for (f, _) in filmcraft_text::families().into_iter().filter(|(f, _)| !f.starts_with('.') && crate::legacy_dropdown::font_matches(f, query)) {
                     let resp = ui.selectable_label(f.eq_ignore_ascii_case(&st.font), &f);
                     // An edge row may be only partly visible; automation must click its visible portion.
                     let visible = resp.rect.intersect(ui.clip_rect());
@@ -1296,6 +1525,7 @@ fn style_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, track_idx: us
                     }
                     if resp.clicked() {
                         actions.push(("captions.setStyle".into(), json!({"track": tr.id.0, "font": f})));
+                        ui.close();
                     }
                 }
             });

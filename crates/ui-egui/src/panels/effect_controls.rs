@@ -342,8 +342,18 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 if fxresp.clicked() {
                     actions.push(("effects.toggleEnabled".into(), json!({"clip": clip.0, "index": idx})));
                 }
-                // (the reset button sits at the row's right end)
-                row_label(bui, pos2(r.min.x + 42.0, r.center().y), crate::i18n::t(def.name), r.max.x - 26.0 - (r.min.x + 42.0), Tokens::ui(12.0), t.text);
+                // Fixed effects may reset but cannot be removed; other effects belong to this clip.
+                let reserve = if def.intrinsic { 26.0 } else { 50.0 };
+                row_label(bui, pos2(r.min.x + 42.0, r.center().y), crate::i18n::t(def.name), r.max.x - reserve - (r.min.x + 42.0), Tokens::ui(12.0), t.text);
+                let mut removed = false;
+                if !def.intrinsic {
+                    let remove = Rect::from_center_size(pos2(r.max.x - 37.0, r.center().y), vec2(21.0, 21.0));
+                    let button = crate::widgets::accessible_name(bui.put(remove, egui::Button::new("").frame(false)), tl!("Remove Effect from Clip"));
+                    icons::paint(bui.painter(), remove.shrink(3.0), Icon::Trash, if button.hovered() { t.text } else { t.text_dim });
+                    app.auto.add(&format!("effectControls.effect.{}.remove.{idx}", e.effect), remove, "Remove Effect from Clip");
+                    removed = button.on_hover_text(tl!("Remove Effect from Clip")).clicked();
+                    if removed { actions.push(("effects.remove".into(), json!({"clip": clip.0, "index": idx}))); }
+                }
                 // reset button
                 let rr = Rect::from_center_size(pos2(r.max.x - 14.0, r.center().y), vec2(16.0, 16.0));
                 let rresp = bui.interact(rr, egui::Id::unique(("fxreset", clip.0, idx)), Sense::click()).on_hover_text(tl!("Reset Effect"));
@@ -358,7 +368,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     } else {
                         app.ui.collapsed_fx.retain(|k| *k != key);
                     }
-                } else if resp.clicked() && !fxresp.clicked() && !rresp.clicked() {
+                } else if resp.clicked() && !fxresp.clicked() && !rresp.clicked() && !removed {
                     actions.push(("effects.select".into(), json!({"clip": clip.0, "effect": idx})));
                 }
                 let mut save_preset = false;
@@ -370,7 +380,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         save_preset = true;
                         ui.close();
                     }
-                    if !def.intrinsic && ui.button(tl!("Clear")).clicked() {
+                    if !def.intrinsic && ui.button(tl!("Remove Effect from Clip")).clicked() {
                         actions.push(("effects.remove".into(), json!({"clip": clip.0, "index": idx})));
                         ui.close();
                     }
@@ -944,12 +954,17 @@ fn param_value_widget(
             let w = 150.0_f32.min(vui.available_width()).max(40.0);
             let prefix = format!("effectControls.text.{}.{}.option", idx, pd.id);
             let combo = if pd.id == "font" {
-                crate::legacy_dropdown::Dropdown::from_id_salt(salt).selected_text(current).width(w).height(400.0).show_ui(vui, |ui| {
-                    for (f, _) in &fams {
+                crate::legacy_dropdown::Dropdown::from_id_salt(salt).selected_text(current).width(w).height(400.0).show_search_ui(vui, |ui, query, search| {
+                    app.auto.add(&format!("effectControls.text.{idx}.font.search"), search.rect, "Search fonts");
+                    let mut results = fams.iter().filter(|(font, _)| crate::legacy_dropdown::font_matches(font, query)).peekable();
+                    if results.peek().is_none() { ui.label(tl!("No matching fonts")); }
+                    for (f, _) in results {
                         let r = ui.selectable_label(f == current, f);
-                        app.auto.add(&format!("{prefix}.{f}"), r.rect, f);
+                        let visible = r.rect.intersect(ui.clip_rect());
+                        if visible.is_positive() { app.auto.add(&format!("{prefix}.{f}"), visible, f); }
                         if r.clicked() {
                             set = Some(json!(f));
+                            ui.close();
                         }
                     }
                 })

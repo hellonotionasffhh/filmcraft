@@ -105,7 +105,8 @@ fn preview_controls(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
 pub(super) fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, seq_id: filmcraft_engine::project::ItemId) {
     let t = app.tokens;
     let mut reg = Reg::default();
-    let Some(q) = app.session.active_sequence().cloned() else { return };
+    let project_snapshot = app.session.project.clone();
+    let Some(q) = project_snapshot.sequence(seq_id) else { return };
     let rate = q.settings.frame_rate;
     // preview (aspect of the output frame)
     let r = app.ui.export.settings.resolve(q.settings.width, q.settings.height, rate, q.settings.sample_rate);
@@ -164,6 +165,7 @@ pub(super) fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Re
     let busy = is_export_busy(app);
     let active_job = active_export_job(app);
     let queue_active = app.session.export_queue.is_active();
+    let cancelling = active_job.as_ref().is_some_and(|job| job.progress.cancel.load(std::sync::atomic::Ordering::Relaxed));
     // range + scaling
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -192,7 +194,7 @@ pub(super) fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Re
                     );
                     drag(ui, &mut reg, "export.range.end", &mut ex.custom_end, DragOptions { range: 0.0..=86_400.0, speed: 0.04, suffix: " s", decimals: 2 });
                 }
-                let (start, end) = range_ticks(ex, &q);
+                let (start, end) = range_ticks(ex, q);
                 let span = filmcraft_time::TimeRange::from_bounds(start, end);
                 let frames = rate.frame_at(end - Tick(1)).saturating_add(1).saturating_sub(rate.frame_at(start)).max(0);
                 let seconds = format!("{:.3}", span.duration.seconds());
@@ -204,8 +206,8 @@ pub(super) fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Re
                 let resp = ui.label(egui::RichText::new(&label).color(t.text_dim));
                 reg.add("export.range.duration", resp.rect, label);
             });
-            let (start, end) = range_ticks(ex, &q);
-            if ex.range == "inOut" && filmcraft_engine::export_tools::single_frame_in_out(&q, filmcraft_time::TimeRange::from_bounds(start, end)) {
+            let (start, end) = range_ticks(ex, q);
+            if ex.range == "inOut" && filmcraft_engine::export_tools::single_frame_in_out(q, filmcraft_time::TimeRange::from_bounds(start, end)) {
                 let warning = tl!("Source In/Out is only 1 frame. Choose Entire Source to export the whole sequence.");
                 let resp = child.add(egui::Label::new(egui::RichText::new(warning).color(t.danger)).wrap());
                 reg.add("export.range.warning", resp.rect, warning);
@@ -227,7 +229,7 @@ pub(super) fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Re
             }
         });
         // summary
-        let range = range_ticks(ex, &q);
+        let range = range_ticks(ex, q);
         let sum = ex.settings.summary(q.settings.width, q.settings.height, rate, q.settings.sample_rate, range.1 - range.0);
         child.add_space(8.0);
         let resp = egui::Frame::NONE
@@ -291,14 +293,16 @@ pub(super) fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Re
     ui.painter().text(queue.center(), Align2::CENTER_CENTER, tl!("Send to Queue"), Tokens::semibold(12.5), text_color);
     reg.add("export.sendToQueue", queue, "Send to Queue");
 
-    let button_label = if queue_active {
+    let button_label = if cancelling && !queue_active {
+        tl!("Cancelling…")
+    } else if queue_active {
         tl!("Exporting")
     } else if active_job.is_some() {
         tl!("Cancel")
     } else {
         tl!("Export")
     };
-    let go_enabled = !queue_active;
+    let go_enabled = !queue_active && !cancelling;
     let resp = ui.interact(go, egui::Id::unique("export-go"), if go_enabled { Sense::click() } else { Sense::hover() });
     let fill_color = if !go_enabled {
         t.field_bg
@@ -317,7 +321,11 @@ pub(super) fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Re
     if resp.clicked() && go_enabled {
         if let Some(job) = active_job {
             job.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            app.ui.status = tl!("Cancelling export…").into();
+            ui.ctx().request_repaint();
         } else {
+            app.stop();
+            app.stop_source();
             let r = app.session.execute("file.exportMedia", export_params(app));
             match r {
                 Ok(v) => app.ui.status = tlf!("Exporting {path}", path = v["path"].as_str().unwrap_or("")),

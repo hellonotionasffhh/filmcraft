@@ -81,7 +81,19 @@ async function main() {
   });
   if(sampleRate!==SR) throw Error('Unexpected on-disk sample rate');
   await mkdir(outputDir); // Only an empty, newly owned job output location.
-  for(const name of ['dialogue','music','effects'])
+  const names=['dialogue','music','effects'];
+  if(names.some(name=>stems[name]?.length!==2 || stems[name].some(ch=>ch.length!==channels[0].length)))
+    throw Error('Unexpected separated track duration or channels');
+  // Share half of the residual without forcing the entire estimation error into
+  // a stem. No extra inference or allocation; reduce recombination error by 6 dB.
+  for(let c=0;c<2;c++) {
+    const d=stems.dialogue[c], m=stems.music[c], f=stems.effects[c];
+    for(let i=0;i<channels[c].length;i++) {
+      const correction=(channels[c][i]-d[i]-m[i]-f[i])/6;
+      d[i]+=correction; m[i]+=correction; f[i]+=correction;
+    }
+  }
+  for(const name of names)
     await writeFile(join(outputDir,name+'.wav'),writeWav(stems[name],channels[0].length),{flag:'wx'});
   console.log(JSON.stringify({model:'MRX',frames:channels[0].length,sampleRate:SR,files:['dialogue.wav','music.wav','effects.wav']}));
 }

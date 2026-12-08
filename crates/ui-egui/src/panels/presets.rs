@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use egui::{Align2, Rect, Sense, pos2, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
 use crate::icons::{self, Icon};
@@ -243,12 +243,21 @@ pub fn run(app: &mut FilmcraftApp, ctx: &egui::Context, cmd: &str, name: &str) {
                 let mut skipped = 0usize;
                 let mut warnings = 0usize;
                 let mut errors = Vec::new();
+                let mut detail = None::<String>;
                 for path in paths {
                     match app.session.execute("presets.import", json!({"path": path})) {
                         Ok(v) => {
                             imported += v["imported"].as_array().map_or(0, Vec::len);
                             skipped += v["skipped"].as_array().map_or(0, Vec::len);
                             warnings += v["warning_count"].as_u64().unwrap_or(0) as usize;
+                            if detail.is_none() {
+                                detail = v["skipped"].as_array().and_then(|a| a.first()).map(|entry| {
+                                    let name = entry["name"].as_str().unwrap_or("Preset");
+                                    let effect = entry["effects"].as_array().and_then(|a| a.first()).and_then(Value::as_str)
+                                        .or_else(|| entry["reason"].as_str()).unwrap_or("unsupported effect");
+                                    format!("{name}: {effect}")
+                                }).or_else(|| v["warnings"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(str::to_owned));
+                            }
                         }
                         Err(e) => errors.push(e.to_string()),
                     }
@@ -272,6 +281,10 @@ pub fn run(app: &mut FilmcraftApp, ctx: &egui::Context, cmd: &str, name: &str) {
                 } else {
                     tlf!("Imported {n} preset(s)", n = imported)
                 };
+                if let Some(detail) = detail {
+                    app.ui.status.push_str(" · ");
+                    app.ui.status.extend(detail.chars().filter(|c| !c.is_control()).take(240));
+                }
             });
         }
         "presets.scan" => match app.session.execute("presets.scan", json!({})) {

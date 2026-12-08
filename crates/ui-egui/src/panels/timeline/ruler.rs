@@ -31,7 +31,8 @@ pub(super) fn draw_top(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, se
     p.rect_filled(Rect::from_min_max(rect.min, pos2(rect.max.x, ruler.max.y)), 0.0, t.panel_bg);
     // current timecode: Premiere's big blue timecode
     let tc = format_time(app.session.playhead(), rate, seq.settings.drop_frame, seq.settings.display, seq.settings.sample_rate as i64);
-    let tc_rect = Rect::from_min_size(pos2(rect.min.x + 14.0, rect.min.y + 4.0), vec2(hw - 20.0, 20.0));
+    let origin = app.tl.follow_scroll_origins.get(&seq_id).copied();
+    let tc_rect = Rect::from_min_size(pos2(rect.min.x + 14.0, rect.min.y + 4.0), vec2(hw - if origin.is_some() { 47.0 } else { 20.0 }, 20.0));
     let tc_id = egui::Id::unique(("timeline-tc", seq_id));
     match crate::widgets::timecode_field(
         ui,
@@ -54,6 +55,22 @@ pub(super) fn draw_top(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, se
         None => {}
     }
     app.auto.add("timeline.timecode", tc_rect, &tc);
+    if let Some(origin) = origin {
+        let button = Rect::from_min_size(pos2(rect.min.x + hw - 27.0, rect.min.y + 3.0), vec2(22.0, 22.0));
+        let title = tl!("Return to Original Playhead");
+        let time = format_time(origin, rate, seq.settings.drop_frame, seq.settings.display, seq.settings.sample_rate as i64);
+        let resp = ui.put(button, egui::Button::new("↶"))
+            .on_hover_text(format!("{title} · {time}"));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), title));
+        app.auto.add("timeline.followScroll.return", button, title);
+        if resp.clicked() {
+            app.tl.follow_scroll_origins.remove(&seq_id);
+            app.stop_for_scrub();
+            app.session.set_playhead(origin.min(seq.duration()));
+            super::reveal_playhead(app, ui.ctx());
+            ui.ctx().request_repaint();
+        }
+    }
     // toolbar: 30 × 30 buttons, "on" = #4b4b4b fill
     let mut x = rect.min.x + 12.0;
     let y = rect.min.y + 26.0;
@@ -147,8 +164,8 @@ pub(super) fn draw_top(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, se
         use filmcraft_engine::previews::BarState;
         let (c, what) = match span.state {
             BarState::None => continue,
-            BarState::Yellow => (t.render_yellow, tl!("Unrendered: should play back in real time")),
-            BarState::Red => (t.render_red, tl!("Unrendered: render to play back in real time")),
+            BarState::Yellow => (t.render_yellow, tl!("No preview cached. Estimated to play in real time.")),
+            BarState::Red => (t.render_red, tl!("Heavy section without a cached preview. Render previews for smoother playback. Export still renders at full quality.")),
             BarState::Green => (t.render_green, tl!("Rendered preview")),
         };
         let r = Rect::from_min_max(pos2(layout.x_of(span.start), rb.min.y), pos2(layout.x_of(span.end), rb.max.y)).intersect(ruler);
@@ -187,6 +204,24 @@ pub(super) fn draw_top(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, se
     }
     // markers: 8 × 12 pt pentagons in the marker colour, on the top row
     draw_markers(app, ui, &clip, layout, seq);
+    // A distinct remembered marker remains visible at the nearer edge when its actual
+    // time is outside the browsed area. It doesn't intercept ordinary ruler scrubbing.
+    if let Some(origin) = app.tl.follow_scroll_origins.get(&seq_id)
+        && ruler.width() > 12.0
+    {
+        let raw = layout.x_of(*origin);
+        let x = raw.clamp(ruler.min.x + 6.0, ruler.max.x - 6.0);
+        let y = ruler.min.y + 9.0;
+        let shape = if raw < ruler.min.x {
+            vec![pos2(x - 5.0, y), pos2(x + 4.0, y - 5.0), pos2(x + 4.0, y + 5.0)]
+        } else if raw > ruler.max.x {
+            vec![pos2(x + 5.0, y), pos2(x - 4.0, y - 5.0), pos2(x - 4.0, y + 5.0)]
+        } else {
+            vec![pos2(x - 5.0, y), pos2(x, y - 5.0), pos2(x + 5.0, y), pos2(x, y + 5.0)]
+        };
+        clip.add(egui::Shape::convex_polygon(shape, t.render_yellow, Stroke::NONE));
+        app.auto.add("timeline.followScroll.origin", Rect::from_center_size(pos2(x, y), vec2(10.0, 10.0)), tl!("Original Playhead"));
+    }
     app.auto.add("timeline.ruler", ruler, "time ruler");
 }
 
@@ -229,6 +264,13 @@ fn draw_markers(app: &mut FilmcraftApp, ui: &egui::Ui, clip: &egui::Painter, lay
 /// The Timeline Display Settings popup from the ruler toolbar: thumbnails, waveforms, edit
 /// markers and the track-height presets.
 fn timeline_settings(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+    let follow = ui.checkbox(&mut app.tl.follow_scroll, tl!("Follow Scroll"))
+        .on_hover_text(tl!("While paused, move an offscreen playhead into the time you browse horizontally."));
+    app.auto.add("timeline.settings.followScroll", follow.rect, tl!("Follow Scroll"));
+    if follow.changed() && !app.tl.follow_scroll {
+        app.tl.follow_scroll_origins.clear();
+    }
+    ui.separator();
     let c = ui.checkbox(&mut app.ui.timeline.show_thumbnails, tl!("Show Video Thumbnails"));
     app.auto.add("timeline.settings.showThumbnails", c.rect, "Show Video Thumbnails");
     let on = app.ui.timeline.show_thumbnails;

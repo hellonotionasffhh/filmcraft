@@ -2048,6 +2048,38 @@ fn selected_text_layers_share_style_in_the_properties_panel() {
 }
 
 #[test]
+fn searching_graphic_fonts_keeps_the_popup_open_and_applies_to_both_layers() {
+    let mut d = Driver::new();
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    let clip = d.exec("graphics.newText", json!({"text": "One", "font": "Inter"}))["clip"].as_u64().unwrap();
+    d.exec("graphics.newText", json!({"clip": clip, "text": "Two", "font": "Inter"}));
+    d.exec("graphics.selectLayer", json!({"clip": clip, "layers": [0, 1]}));
+    d.ok("ui.set", json!({"focused": "Properties"}));
+    d.ok("ui.menu.invoke", json!({"id": "window.maximizeFrame"}));
+    d.frames(4);
+    crate::support::reveal_in_panel(&mut d, "graphics.prop.font");
+    d.ok("ui.click", json!({"id": "graphics.prop.font"}));
+    d.frames(3);
+    d.ok("ui.click", json!({"id": "graphics.prop.font.search"}));
+    d.ok("ui.type", json!({"text": "xyz-font-not-installed-zzz"}));
+    d.frames(3);
+    let options = d.ok("ui.elements", json!({"prefix": "graphics.prop.font.option."}));
+    assert!(options.as_array().unwrap().is_empty(), "the query filters out nonmatching families");
+    d.rect("graphics.prop.font.search");
+    d.ok("ui.key", json!({"key": "Cmd+A"}));
+    let family = filmcraft_text::picker_families().into_iter().map(|(f, _)| f)
+        .find(|f| !f.eq_ignore_ascii_case("Inter")).expect("a second font family");
+    d.ok("ui.type", json!({"text": family}));
+    d.frames(3);
+    d.ok("ui.click", json!({"id": format!("graphics.prop.font.option.{family}")}));
+    d.frames(3);
+    for l in [0, 1] {
+        assert_eq!(d.exec("graphics.textStyle", json!({"clip": clip, "layer": l}))["font"], family);
+    }
+    assert_eq!(layer_texts(&mut d, clip), ["One", "Two"]);
+}
+
+#[test]
 fn copying_style_in_properties_pastes_to_selected_layers_without_replacing_words() {
     let mut d = Driver::new();
     d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));

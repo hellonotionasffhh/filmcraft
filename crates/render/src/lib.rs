@@ -48,6 +48,11 @@ use filmcraft_time::{Tick, TimeDisplay, format_time};
 pub use blend::Blend;
 pub use image::Image;
 
+/// Check the original request from a Rayon worker before drawing another row.
+fn cancelled_in(ctx: &filmcraft_media::cancel::Context) -> bool {
+    ctx.clone().run(filmcraft_media::cancel::cancelled)
+}
+
 /// Resolves project items to media sources (the engine owns the media pool).
 pub trait SourceProvider: Sync {
     fn source(&self, item: ItemId) -> Option<SharedSource>;
@@ -221,17 +226,41 @@ pub(crate) fn render_seq_tracks(project: &Project, seq: &Sequence, t: Tick, opts
 
 /// Find a possible covering plain media layer before decoding lower tracks. The caller must
 /// confirm actual decoded opacity and full coverage; missing or alpha media cannot hide tracks.
-pub(crate) fn possible_cover(project:&Project,seq:&Sequence,t:Tick,opts:RenderOptions)->Option<usize>{
-    let size=(seq.settings.width,seq.settings.height);
-    let first=seq.video_tracks.iter().position(|tr|tr.enabled&&(tr.item_at(t).is_some_and(|i|i.enabled)||tr.transitions.iter().any(|x|x.range().contains(t))))?;
-    seq.video_tracks.iter().enumerate().rev().find_map(|(i,tr)|{
-        if i<=first||!tr.enabled||tr.transitions.iter().any(|x|x.range().contains(t)){return None;}
-        let it=tr.item_at(t).filter(|it|it.enabled)?;
-        if !matches!(project.item(it.item)?.kind,ItemKind::Media(_)|ItemKind::Subclip{..})
-            ||(opts.effects&&it.has_standard_effects())||it.has_opacity_masks(){return None;}
-        let mt=it.effect_time_at(t);
-        if opacity_blend(it,mt)!=(1.0,Blend::Normal)||source_size(project,it.item)!=Some(size){return None;}
-        let m=motion_matrix(seq,it,size,source_par(project,it.item),mt);
+pub(crate) fn possible_cover(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions) -> Option<usize> {
+    possible_cover_if(project, seq, t, |it| !opts.effects || !it.has_standard_effects())
+}
+
+/// A GPU plan does not have the pixels after its GPU effects. The CPU can verify the actual
+/// output alpha after these local effects, none of which reads another layer or another frame.
+fn possible_cpu_cover(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions) -> Option<usize> {
+    possible_cover_if(project, seq, t, |it| {
+        !opts.effects || it.effects.iter().all(|e| {
+            !e.enabled || !e.def().is_some_and(|d| !d.intrinsic) || (e.masks.is_empty() && matches!(
+                e.effect.as_str(),
+                "brightness_contrast" | "camera_blur" | "color_balance" | "directional_blur" |
+                "gamma_correction" | "gaussian_blur" | "invert" | "levels" | "lumetri" |
+                "noise" | "posterize" | "proc_amp" | "radial_blur_clip" | "sharpen" | "tint" | "unsharp_mask"
+            ))
+        })
+    })
+}
+
+fn possible_cover_if(project: &Project, seq: &Sequence, t: Tick, may_cover: impl Fn(&TrackItem) -> bool) -> Option<usize> {
+    let size = (seq.settings.width, seq.settings.height);
+    let first = seq.video_tracks.iter().position(|tr| tr.enabled && (tr.item_at(t).is_some_and(|i| i.enabled) || tr.transitions.iter().any(|x| x.range().contains(t))))?;
+    seq.video_tracks.iter().enumerate().rev().find_map(|(i, tr)| {
+        if i <= first || !tr.enabled || tr.transitions.iter().any(|x| x.range().contains(t)) {
+            return None;
+        }
+        let it = tr.item_at(t).filter(|it| it.enabled)?;
+        if !matches!(project.item(it.item)?.kind, ItemKind::Media(_) | ItemKind::Subclip { .. }) || it.has_opacity_masks() || !may_cover(it) {
+            return None;
+        }
+        let mt = it.effect_time_at(t);
+        if opacity_blend(it, mt) != (1.0, Blend::Normal) || source_size(project, it.item) != Some(size) {
+            return None;
+        }
+        let m = motion_matrix(seq, it, size, source_par(project, it.item), mt);
         identity_placement(&m).then_some(i)
     })
 }
@@ -243,22 +272,28 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
         return canvas;
     }
     let tc = format_time(t, seq.settings.frame_rate, seq.settings.drop_frame, TimeDisplay::Timecode, seq.settings.sample_rate as i64);
-    let mut first=0;
-    // Decode the candidate first. Only skip the occluded tracks once its real pixels prove
-    // it is fully opaque. Never change a missing-media fallback, blend or transparent result.
-    if only.is_none() {
-        if let Some(index)=possible_cover(project,seq,t,opts) {
-            if let Some(it)=seq.video_tracks[index].item_at(t) {
-                match item_layer_ex(project,seq,it,t,opts,sources,LayerWant{tc:&tc,allow_region:true}) {
-                    Some(Layer::Full{image,opacity:1.0,blend:Blend::Normal,opaque:true}) if (image.w,image.h)==(w,h) => {
-                        canvas.set(image);first=index+1;
-                    }
-                    Some(Layer::Frame{frame,n,opacity:1.0,blend:Blend::Normal}) if frame.decimated_size(n)==(w,h) => {
-                        canvas.set_frame(frame,n);first=index+1;
-                    }
-                    _=>{}
-                }
+    let mut first = 0;
+    let mut prepared = None;
+    // Render the candidate first, but skip lower layers only after its real pixels prove it
+    // is fully opaque. A transparent candidate is reused in order instead of rendered twice.
+    if only.is_none()
+        && let Some(index) = possible_cpu_cover(project, seq, t, opts)
+        && let Some(it) = seq.video_tracks[index].item_at(t)
+    {
+        match item_layer_ex(project, seq, it, t, opts, sources, LayerWant { tc: &tc, allow_region: true }) {
+            Some(Layer::Full { image, opacity: 1.0, blend: Blend::Normal, opaque })
+                if (image.w, image.h) == (w, h)
+                    && (opaque || image.px.par_chunks_exact(4).all(|p| p[3] == 1.0)) =>
+            {
+                canvas.set(image);
+                first = index + 1;
             }
+            Some(Layer::Frame { frame, n, opacity: 1.0, blend: Blend::Normal }) if frame.decimated_size(n) == (w, h) => {
+                canvas.set_frame(frame, n);
+                first = index + 1;
+            }
+            Some(layer) => prepared = Some((index, layer)),
+            None => {}
         }
     }
     for (ti, track) in seq.video_tracks.iter().enumerate().skip(first) {
@@ -322,7 +357,12 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
             }
             continue;
         }
-        match item_layer_ex(project, seq, item, t, opts, sources, LayerWant { tc: &tc, allow_region: true }) {
+        let layer = if prepared.as_ref().is_some_and(|(index, _)| *index == ti) {
+            prepared.take().map(|(_, layer)| layer)
+        } else {
+            item_layer_ex(project, seq, item, t, opts, sources, LayerWant { tc: &tc, allow_region: true })
+        };
+        match layer {
             Some(Layer::Full { image, opacity, blend: bl, opaque }) => {
                 if opaque && opacity == 1.0 && bl == Blend::Normal && (image.w, image.h) == (w, h) {
                     // A fully opaque normal layer replaces everything underneath without blending.
@@ -603,9 +643,22 @@ pub(crate) fn item_layer_ex(
     if matches!(pi.kind, ItemKind::Graphic { .. }) && !(item.has_opacity_masks() || opts.effects && item.has_standard_effects()) {
         // vectors straight to the output: no resampling, crisp at any Motion scale
         let m = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion);
+        let (op, bl) = opacity_blend(item, mt);
+        if allow_region {
+            // Typeset only the pixels the title occupies. Reuse the same tight raster as the
+            // GPU planner: CPU playback and export need not allocate/blend a full RGBA canvas
+            // per title for keyframed Motion/Opacity. Graphic clips that need effects or masks
+            // still take the full source path so their margins and sampling remain unchanged.
+            return graphic_clip::render_graphic_tight(item, mt, src_size, &m, w, h).map(|(image, x, y)| Layer::Region {
+                image,
+                x: x as usize,
+                y: y as usize,
+                opacity: op,
+                blend: bl,
+            });
+        }
         let mut canvas = Image::new(w, h);
         graphic_clip::render_graphic(item, mt, src_size, &m, &mut canvas);
-        let (op, bl) = opacity_blend(item, mt);
         return Some(Layer::Full { image: canvas, opacity: op, blend: bl, opaque: false });
     }
     // plain media: nothing but the frame itself reaches the output

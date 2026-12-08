@@ -43,8 +43,8 @@
 //!   after pulling, before a frame is encoded (the batch is then not encoded; its audio is not
 //!   recovered, see the known issue above) and the prefetched batch is dropped too, because the step
 //!   did not advance `next`.
-//! * **Cancellation** is checked at the start of every step, which drops the prefetched frames;
-//!   the prefetch is not started once it is set.
+//! * **Cancellation** is checked between frames on both sides of the pipeline and propagated to
+//!   media readers. A cancelled batch is discarded; a partially drawn frame is never encoded.
 //! * **Panics.** The prefetch runs under `catch_unwind` and becomes an [`ExportError`]; a panic of
 //!   the encode side unwinds the calling thread as before (the job guard turns it into an error).
 //! * **Memory.** Two batches are in flight instead of one, so the batch is capped by
@@ -115,23 +115,39 @@ struct Ahead {
 /// must be rendered again.
 /// `prepare` (the encoder's [`VideoEncoder::prepare_ahead`]) then works on each frame, numbered
 /// from `f0` like [`EncoderFrame::index`].
-fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider, prepare: Option<&PrepareAhead>, f0: i64) -> Option<Vec<Frame>> {
+fn render_batch(
+    pipe: &Pipeline,
+    f: i64,
+    end: i64,
+    sources: &dyn SourceProvider,
+    prepare: Option<&PrepareAhead>,
+    f0: i64,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<Vec<Frame>>> {
     let pending = AtomicBool::new(false);
-    let frames: Vec<Frame> = (f..end)
+    let frames: Result<Vec<Frame>> = (f..end)
         .into_par_iter()
         .map(|fi| {
-            let frame = pipe.frame(fi, sources);
+            check_cancel(cancel)?;
+            let frame = filmcraft_media::cancel::with_cancel(cancel, || pipe.frame(fi, sources));
             if filmcraft_media::pending::take() {
                 pending.store(true, Ordering::Relaxed);
             }
+            check_cancel(cancel)?;
             if let Some(prepare) = prepare {
                 let index = u64::try_from(fi - f0).unwrap_or(u64::MAX);
                 prepare(&EncoderFrame { width: pipe.w, height: pipe.h, rgba: &frame.0, hdr: pipe.hdr_out.then_some(frame.1.as_slice()), index });
             }
-            frame
+            Ok(frame)
         })
         .collect();
-    (!pending.load(Ordering::Relaxed)).then_some(frames)
+    let frames = frames?;
+    check_cancel(cancel)?;
+    Ok((!pending.load(Ordering::Relaxed)).then_some(frames))
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) { Err(ExportError::Cancelled) } else { Ok(()) }
 }
 
 /// What encoding a batch came to.
@@ -534,7 +550,8 @@ impl Exporter {
             return Ok(Step::Progress);
         }
         let finishing = web_time::Instant::now();
-        let mixed = self.audio.as_mut().and_then(|a| a.rest(sources));
+        let mixed = filmcraft_media::cancel::with_cancel(&progress.cancel, || self.audio.as_mut().and_then(|a| a.rest(sources)));
+        check_cancel(&progress.cancel)?;
         if filmcraft_media::pending::take() {
             return Ok(Step::Pending);
         }
@@ -554,6 +571,7 @@ impl Exporter {
                 mux.set_sample_entry(at, entry).map_err(|e| ExportError::Io(e.to_string()))?;
             }
         }
+        check_cancel(&progress.cancel)?;
         let (bytes, extra_files) = match self.mxf.take() {
             Some(m) => m.finish(&self.settings)?,
             None => {
@@ -561,6 +579,7 @@ impl Exporter {
                 // Upload services and progressive players need the MP4 metadata before media.
                 // The muxer relocates data in bounded chunks and adjusts every sample offset.
                 let w = if self.brand == Brand::Mp4 { mux.finish_faststart() } else { mux.finish() }.map_err(|e| ExportError::Io(e.to_string()))?;
+                check_cancel(&progress.cancel)?;
                 (w.finish(&self.settings)?, Vec::new())
             }
         };
@@ -592,7 +611,7 @@ impl Exporter {
             _ => {
                 let (f, end) = (self.next, self.next.saturating_add(self.batch_len()).min(self.f1));
                 let pipe = &self.pipe;
-                match timed(Stage::Render, || render_batch(pipe, f, end, sources, prepare.as_ref(), f0)) {
+                match timed(Stage::Render, || render_batch(pipe, f, end, sources, prepare.as_ref(), f0, &progress.cancel))? {
                     Some(frames) => (f, frames),
                     None => return Ok(Step::Pending),
                 }
@@ -606,7 +625,7 @@ impl Exporter {
         let plan =
             (end < self.f1 && self.overlapping() && !progress.cancel.load(Ordering::Relaxed)).then(|| (end, end.saturating_add(self.batch_len()).min(self.f1)));
         let Some((a, b)) = plan else {
-            return match self.encode_batch(f, frames, sources)? {
+            return match self.encode_batch(f, frames, sources, &progress.cancel)? {
                 Encoded::Pending => Ok(Step::Pending),
                 Encoded::Done => {
                     progress.done.fetch_add((end - f) as u64, Ordering::Relaxed);
@@ -616,13 +635,13 @@ impl Exporter {
             };
         };
         let pipe = self.pipe.clone();
-        let mut slot: Option<std::thread::Result<Option<Vec<Frame>>>> = None;
+        let mut slot: Option<std::thread::Result<Result<Option<Vec<Frame>>>>> = None;
         let mut encode_done: Option<web_time::Instant> = None;
         let encoded = rayon::in_place_scope(|s| {
             s.spawn(|_| {
-                slot = Some(catch_unwind(AssertUnwindSafe(|| timed(Stage::Render, || render_batch(&pipe, a, b, sources, prepare.as_ref(), f0)))));
+                slot = Some(catch_unwind(AssertUnwindSafe(|| timed(Stage::Render, || render_batch(&pipe, a, b, sources, prepare.as_ref(), f0, &progress.cancel)))));
             });
-            let r = self.encode_batch(f, frames, sources);
+            let r = self.encode_batch(f, frames, sources, &progress.cancel);
             encode_done = Some(web_time::Instant::now());
             r
         });
@@ -630,6 +649,7 @@ impl Exporter {
         if let Some(t) = encode_done {
             note_stage(Stage::Wait, t.elapsed());
         }
+        check_cancel(&progress.cancel)?;
         match encoded? {
             Encoded::Pending => Ok(Step::Pending),
             Encoded::Done => {
@@ -637,9 +657,10 @@ impl Exporter {
                 progress.done.fetch_add((end - f) as u64, Ordering::Relaxed);
                 self.next = end;
                 match slot {
-                    Some(Ok(Some(frames))) => self.ahead = Some(Ahead { first: a, frames }),
+                    Some(Ok(Ok(Some(frames)))) => self.ahead = Some(Ahead { first: a, frames }),
                     // a source was not ready: the next step renders this batch again
-                    Some(Ok(None)) | None => {}
+                    Some(Ok(Ok(None))) | None => {}
+                    Some(Ok(Err(e))) => return Err(e),
                     Some(Err(_)) => return Err(ExportError::Encode("internal error while rendering a frame (the panic was logged by the panic hook)".into())),
                 }
                 Ok(Step::Progress)
@@ -649,9 +670,10 @@ impl Exporter {
 
     /// Encode the rendered frames `f..` (the analysis pass of a two-pass export only encodes), mux
     /// them with their audio, and drop each frame as soon as it is encoded.
-    fn encode_batch(&mut self, f: i64, frames: Vec<Frame>, sources: &dyn SourceProvider) -> Result<Encoded> {
+    fn encode_batch(&mut self, f: i64, frames: Vec<Frame>, sources: &dyn SourceProvider, cancel: &Arc<AtomicBool>) -> Result<Encoded> {
         if self.first_pass {
             for (k, frame) in frames.into_iter().enumerate() {
+                check_cancel(cancel)?;
                 timed(Stage::Encode, || self.encode(std::slice::from_ref(&frame), f + k as i64))?;
             }
             return Ok(Encoded::Done);
@@ -665,8 +687,9 @@ impl Exporter {
         if let Some(sr) = self.audio.as_ref().map(|a| a.sr) {
             let t = web_time::Instant::now();
             for &g in &cuts {
+                check_cancel(cancel)?;
                 let until = self.sample_at_frame(g, sr);
-                mixed.push(self.audio.as_mut().and_then(|a| a.pull(until, sources)));
+                mixed.push(filmcraft_media::cancel::with_cancel(cancel, || self.audio.as_mut().and_then(|a| a.pull(until, sources))));
             }
             note_stage(Stage::Audio, t.elapsed());
         }
@@ -676,6 +699,7 @@ impl Exporter {
         }
         let mut mixed = mixed.into_iter();
         for (k, frame) in frames.into_iter().enumerate() {
+            check_cancel(cancel)?;
             let fi = f + k as i64;
             let packets = timed(Stage::Encode, || self.encode(std::slice::from_ref(&frame), fi))?;
             self.queued.extend(packets);

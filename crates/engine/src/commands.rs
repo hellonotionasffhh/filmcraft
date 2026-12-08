@@ -524,6 +524,49 @@ pub(crate) fn item_p(p: &Value, k: &str) -> Option<ItemId> {
     u64_p(p, k).map(ItemId)
 }
 
+/// Downward drags exchange a single occupied slot per clip. Preflight the full edit,
+/// so a tight or ambiguous slot cancels instead of invoking the usual overwrite.
+fn plan_downward_swaps(q: &filmcraft_project::Sequence, moves: &mut Vec<(ClipId, TrackId, Tick, bool)>) -> Result<()> {
+    const CMD: &str = "timeline.move";
+    let requested: std::collections::HashSet<_> = moves.iter().map(|m| m.0).collect();
+    let mut displaced = std::collections::HashSet::new();
+    let mut exchanges = Vec::new();
+    for &(id, dest, at, _) in moves.iter() {
+        let (source, clip) = q.find_item(id).ok_or(edit::EditError::NoItem(id))?;
+        let track = q.track(dest).ok_or(edit::EditError::NoTrack(dest))?;
+        let mut hits = track.items.iter().filter(|other| !requested.contains(&other.id)
+            && other.start < at + clip.duration && at < other.end());
+        let Some(other) = hits.next() else { continue };
+        if source == dest || hits.next().is_some() || !displaced.insert(other.id) {
+            return Err(bad(CMD, "Cannot exchange this drop without covering another clip"));
+        }
+        exchanges.push((other.id, source, clip.start, false));
+    }
+    moves.extend(exchanges);
+    let moving: std::collections::HashSet<_> = moves.iter().map(|m| m.0).collect();
+    let mut placed: Vec<(TrackId, Tick, Tick)> = Vec::new();
+    for &(id, dest, at, _) in moves.iter() {
+        let (_, clip) = q.find_item(id).ok_or(edit::EditError::NoItem(id))?;
+        if displaced.contains(&id) && at != clip.start && let Some(link) = clip.link
+            && q.all_tracks().flat_map(|t| t.items.iter()).any(|partner| {
+                partner.link == Some(link)
+                    && moves.iter().find(|m| m.0 == partner.id).map(|m| m.2 - partner.start).unwrap_or_default() != at - clip.start
+            })
+        {
+            return Err(bad(CMD, "The exchange would move a clip out of sync with its linked audio or video"));
+        }
+        let end = at + clip.duration;
+        let occupied = q.track(dest).ok_or(edit::EditError::NoTrack(dest))?.items.iter()
+            .any(|other| !moving.contains(&other.id) && other.start < end && at < other.end());
+        let collides = placed.iter().any(|&(track, start, finish)| track == dest && start < end && at < finish);
+        if occupied || collides {
+            return Err(bad(CMD, "The clips do not fit in the exchanged slots"));
+        }
+        placed.push((dest, at, end));
+    }
+    Ok(())
+}
+
 /// `timeline.move`: move the listed clips to (track, time). With Linked Selection on (or
 /// `linked: true`) the linked partners of a listed clip that are not listed themselves follow by
 /// the same time offset on their own tracks, so picture and sound stay in sync; a partner on a
@@ -623,6 +666,9 @@ fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ins = bool_p(p, "insert").unwrap_or(false);
     let copy = bool_p(p, "copy").unwrap_or(false);
+    if bool_p(p, "swapDown").unwrap_or(false) && !copy && !ins && !moves.iter().any(|m| m.3) {
+        plan_downward_swaps(q, &mut moves)?;
+    }
     // every clip on the sequence now: id -> (track, start, end, project item)
     let spots = |s: &Session| -> Vec<(u64, TrackId, Tick, Tick, ItemId)> {
         let q = s.active_sequence();
@@ -1320,12 +1366,6 @@ fn place_one(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let v = v.filter(|_| video);
     let a = a.filter(|_| audio);
-    if p.get("video").is_some() && video && has_video && v.is_none() {
-        return Err(bad("timeline.place", "no video destination: add or enable a video track"));
-    }
-    if p.get("audio").is_some() && audio && has_audio && a.is_none() {
-        return Err(bad("timeline.place", "no audio destination: add or enable an audio track"));
-    }
     let full = full_duration(s, pi);
     let (mi, mo) = match &pi.kind {
         ItemKind::Media(m) => (m.mark_in, m.mark_out.map(|o| o + pi.frame_rate().frame_duration())),
@@ -1344,6 +1384,34 @@ fn place_one(s: &mut Session, p: &Value) -> Result<Value> {
     let end = rate.snap_nearest(Tick(at.0.saturating_add(dur.0)));
     let at = rate.snap_nearest(at);
     let dur = end - at;
+    if bool_p(p, "lowestAvailable").unwrap_or(false)
+        && p.get("track").is_none_or(Value::is_null) && p.get("audioTrack").is_none_or(Value::is_null)
+        && !bool_p(p, "insert").unwrap_or(false) && dur > Tick::ZERO
+    {
+        let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+        let (v_lanes, a_lanes) = s.placement_lanes(item, TimeRange::new(sin, dur), video, audio);
+        // Look at the whole range (and every lane for multistream audio), not just the playhead.
+        let lowest = |tracks: &[Track], lanes: usize| {
+            if lanes == 0 {
+                return Value::Null;
+            }
+            tracks.iter().enumerate().find(|(index, _)| {
+                tracks.iter().skip(*index).take(lanes).all(|t| !t.locked && t.enabled &&
+                    t.items.iter().all(|other| other.end() <= at || other.start >= end))
+            }).map_or_else(|| json!("new"), |(_, t)| json!(t.id.0))
+        };
+        let mut params = p.clone();
+        params["lowestAvailable"] = json!(false);
+        params["track"] = lowest(&q.video_tracks, v_lanes);
+        params["audioTrack"] = lowest(&q.audio_tracks, a_lanes);
+        return place_one(s, &params);
+    }
+    if p.get("video").is_some() && video && has_video && v.is_none() {
+        return Err(bad("timeline.place", "no video destination: add or enable a video track"));
+    }
+    if p.get("audio").is_some() && audio && has_audio && a.is_none() {
+        return Err(bad("timeline.place", "no audio destination: add or enable an audio track"));
+    }
     let ids = place_item(
         s,
         ItemPlacement {
@@ -3398,7 +3466,7 @@ fn build() -> Vec<CommandSpec> {
             if !video{return Err(bad("timeline.placeOnCanvas","No video stream"))}
             let time=s.playhead().0;
             s.edit_group("Place Media on Canvas",|s|{
-                let placed=s.execute("timeline.place",json!({"item":item.0,"track":"new","audioTrack":if audio {json!("new")}else{Value::Null},"time":time,"video":true,"audio":audio}))?;
+                let placed=s.execute("timeline.place",json!({"item":item.0,"lowestAvailable":true,"time":time,"video":true,"audio":audio}))?;
                 let clips:Vec<u64>=placed.get("clips").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).filter(|id|s.active_sequence().is_some_and(|q|q.video_tracks.iter().any(|t|t.items.iter().any(|c|c.id.0==*id)))).collect();
                 for clip in clips {
                     s.execute("effects.setParam",json!({"clip":clip,"effect":"motion","param":"position","value":position}))?;
@@ -3411,7 +3479,7 @@ fn build() -> Vec<CommandSpec> {
             "Place Clip",
             [],
             None,
-            r#"{"item":id|"items":[id] (back to back, one undo step),"track":"V1"|id|"A1" (sound only)|"new" (a video track after the last)?,"audioTrack":"A1"|id|"new"?,"time":ticks|"frame":i64|"seconds":f64,"insert":bool,"sourceIn":ticks|{"frame"|"seconds"|"timecode"}?,"duration":ticks|{"frame"|"seconds"|"timecode"}?,"video":bool=true,"audio":bool=true,"matchSequence":bool=false (an empty sequence first takes the clip's frame size and rate)}"#,
+            r#"{"item":id|"items":[id] (back to back, one undo step),"track":"V1"|id|"A1" (sound only)|"new" (a video track after the last)?,"audioTrack":"A1"|id|"new"?,"time":ticks|"frame":i64|"seconds":f64,"insert":bool,"sourceIn":ticks|{"frame"|"seconds"|"timecode"}?,"duration":ticks|{"frame"|"seconds"|"timecode"}?,"video":bool=true,"audio":bool=true,"lowestAvailable":bool=false,"matchSequence":bool=false (an empty sequence first takes the clip's frame size and rate)}"#,
             has_seq,
             |s, p| {
                 let first = item_p(p, "item").or_else(|| p.get("items").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_u64).map(ItemId));
@@ -3481,7 +3549,7 @@ fn build() -> Vec<CommandSpec> {
             "Move Clips",
             [],
             None,
-            r#"{"moves":[{"clip":id,"track":id|"V2"|"new" (after the last of its kind),"time":ticks|{"seconds":f}|{"frame":n}|{"timecode":str}}],"insert":bool,"linked":bool?,"copy":bool?,"captions":[id]?}"#,
+            r#"{"moves":[{"clip":id,"track":id|"V2"|"new" (after the last of its kind),"time":ticks|{"seconds":f}|{"frame":n}|{"timecode":str}}],"insert":bool,"linked":bool?,"copy":bool?,"captions":[id]?,"swapDown":bool?}"#,
             has_seq,
             move_clips
         ),
@@ -3623,7 +3691,7 @@ fn build() -> Vec<CommandSpec> {
         )),
         cmd!("timeline.jCut","J Cut",["Sequence"],None,r#"{"frames":n?}"#,has_seq,|s,p|s.execute("timeline.splitCut",json!({"kind":"J","frames":u64_p(p,"frames").unwrap_or(6)}))),
         cmd!("timeline.lCut","L Cut",["Sequence"],None,r#"{"frames":n?}"#,has_seq,|s,p|s.execute("timeline.splitCut",json!({"kind":"L","frames":u64_p(p,"frames").unwrap_or(6)}))),
-        cmd!("timeline.splitCut","J / L Cut",[],None,r#"{"kind":"J|L","frames":n?}"#,has_seq,|s,p|{
+        cmd!("timeline.splitCut","J / L Cut",[],None,r#"{"kind":"J|L","frames":n?,"left":id?,"right":id?}"#,has_seq,|s,p|{
             let cmd="timeline.splitCut";
             let kind=str_p(p,"kind").unwrap_or("J");
             if !matches!(kind,"J"|"L"){return Err(bad(cmd,"Choose J or L"));}
@@ -3631,9 +3699,17 @@ fn build() -> Vec<CommandSpec> {
             let delta=s.sequence_rate().tick_of(if kind=="J"{-frames}else{frames});
             let seq=s.active_sequence().ok_or(EngineError::NoSequence)?;
             let ph=s.playhead();
+            let target=match (clip_p(p,"left"),clip_p(p,"right")) {
+                (Some(left),Some(right)) => Some((left,right)),
+                (None,None) if p.get("left").is_none() && p.get("right").is_none() => None,
+                _ => return Err(bad(cmd,"Choose both clips at the split edit")),
+            };
             let pair=seq.video_tracks.iter().filter(|t|!t.locked&&t.enabled).flat_map(|t|t.items.windows(2))
                 .filter(|w|w[0].enabled&&w[1].enabled&&w[0].end()==w[1].start&&w[0].link.is_some()&&w[1].link.is_some())
-                .filter(|w|s.state.selection.is_empty()||s.state.selection.contains(&w[0].id)||s.state.selection.contains(&w[1].id))
+                .filter(|w|target.map_or_else(
+                    || s.state.selection.is_empty()||s.state.selection.contains(&w[0].id)||s.state.selection.contains(&w[1].id),
+                    |(left,right)| w[0].id==left&&w[1].id==right,
+                ))
                 .min_by_key(|w|(w[0].end()-ph).0.unsigned_abs())
                 .ok_or_else(||bad(cmd,"Select an adjacent linked video edit"))?;
             let cut=pair[0].end();

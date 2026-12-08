@@ -302,9 +302,11 @@ fn wheel_scroll(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, layout: &
             match sideways {
                 Some(d) => {
                     let v = &mut app.ui.timeline;
+                    let before = v.target_scroll;
                     let limit = max_scroll(seq.duration().seconds(), layout.content.width(), v.pps);
                     v.target_scroll = (v.target_scroll - d as f64 / v.pps).clamp(0.0, limit);
                     v.scroll = v.target_scroll;
+                    super::follow_horizontal_browse(app, &ctx, layout.content.width(), before);
                 }
                 // up and down: the video tracks above the divider, the audio tracks below it (the
                 // lowest video track is at the bottom, so wheeling up brings higher ones in)
@@ -876,7 +878,7 @@ fn commit_drag(app: &mut FilmcraftApp, ctx: &egui::Context, resp: &egui::Respons
         let cancelled = std::mem::take(&mut app.tl.cancelled);
         if !cancelled && let Some(d) = app.tl.drag.take() {
             let r = match d {
-                Drag::Move { clips, offset, track_delta, new_track, copy, .. } if offset != Tick::ZERO || track_delta != 0 || new_track.is_some() => {
+                Drag::Move { clips, offset, track_delta, new_track, copy, start_track, .. } if offset != Tick::ZERO || track_delta != 0 || new_track.is_some() => {
                     // #1104: dropped past the last track, the clips go onto a new one
                     let to = |tid| new_track.map_or_else(|| json!(shift_track(seq, tid, track_delta).unwrap_or(tid).0), |_| json!("new"));
                     let mut seen = std::collections::HashSet::new();
@@ -888,7 +890,8 @@ fn commit_drag(app: &mut FilmcraftApp, ctx: &egui::Context, resp: &egui::Respons
                     // Option held while dropping copies (Premiere: Option-drag duplicates)
                     let copying = copy || mods.alt;
                     let captions = track_select_drag_captions(app, copying, mods.command);
-                    Some(app.session.execute("timeline.move", json!({"moves": moves, "insert": mods.command, "linked": false, "copy": copying, "captions": captions})))
+                    let swap_down = track_delta < 0 && seq.video_tracks.iter().any(|track| track.id == start_track);
+                    Some(app.session.execute("timeline.move", json!({"moves": moves, "insert": mods.command, "linked": false, "copy": copying, "captions": captions, "swapDown": swap_down})))
                 }
                 Drag::Trim { clip, edge, mode, delta, linked, .. } if delta != Tick::ZERO => Some(app.session.execute(
                     "timeline.trim",
@@ -909,6 +912,10 @@ fn commit_drag(app: &mut FilmcraftApp, ctx: &egui::Context, resp: &egui::Respons
                 Drag::WorkArea { start, end, .. } => {
                     let moved = seq.work_area.is_some_and(|w| (w.start, w.end()) != (start, end));
                     moved.then(|| app.session.execute("sequence.setWorkArea", json!({"start": start.0, "end": end.0})))
+                }
+                Drag::Pan { start_scroll, .. } => {
+                    super::follow_horizontal_browse(app, ctx, layout.content.width(), start_scroll);
+                    None
                 }
                 Drag::Marquee { start, before, before_captions, add, individual } => {
                     app.session.state.selection = before;
@@ -1108,19 +1115,24 @@ fn drop_targets(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
         && app.timeline_drop_target(ui.ctx(), p)
     {
         app.pending_timeline_drop = None;
-        let row = layout.row_at(p.y).cloned().or_else(|| layout.rows.iter().find(|r| r.kind == TrackKind::Video).cloned());
-        if let Some(row) = row {
+        let mut params = json!({
+            "items": items.iter().map(|i| i.0).collect::<Vec<_>>(),
+            "time": snap(app, seq, layout, rate.snap_nearest(layout.tick_at(p.x).max(Tick::ZERO)), &[]).0,
+            "insert": false,
+        });
+        if let Some(row) = layout.row_at(p.y) {
             let (vt, at) = match row.kind {
                 TrackKind::Video => (Some(row.track.0), seq.audio_tracks.get(row.index).or(seq.audio_tracks.first()).map(|t| t.id.0)),
                 TrackKind::Audio => (seq.video_tracks.get(row.index).or(seq.video_tracks.first()).map(|t| t.id.0), Some(row.track.0)),
             };
-            let start = snap(app, seq, layout, rate.snap_nearest(layout.tick_at(p.x).max(Tick::ZERO)), &[]);
-            // one command, one undo step: the files go end to end from the drop point
-            let ids: Vec<u64> = items.iter().map(|i| i.0).collect();
-            let params = json!({"items": ids, "track": vt, "audioTrack": at, "time": start.0, "insert": false});
-            if let Err(e) = crate::panels::clip_mismatch::execute(app, "timeline.place", params) {
-                app.ui.status = e;
-            }
+            params["track"] = json!(vt);
+            params["audioTrack"] = json!(at);
+        } else {
+            params["lowestAvailable"] = json!(true);
+        }
+        // One command, one undo step: the files go end to end from the drop point.
+        if let Err(e) = crate::panels::clip_mismatch::execute(app, "timeline.place", params) {
+            app.ui.status = e;
         }
     }
     // preview of OS files being dragged over the Timeline: a placeholder where the drop would start

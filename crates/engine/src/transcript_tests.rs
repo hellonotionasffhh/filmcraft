@@ -295,3 +295,74 @@ fn fast_auto_cut_reviews_silence_without_a_model_and_ripples_picture_and_sound()
     s.undo().unwrap();
     assert_eq!(s.project, before, "one undo restores the original cut and both tracks");
 }
+
+#[test]
+fn compare_takes_builds_a_separate_sequence_with_contiguous_groups_and_twelve_second_gaps() {
+    let dir=tempfile::tempdir().unwrap();
+    let mut s=Session::default();
+    s.execute("file.newSequence",json!({"name":"Original", "fps":24,"video":1,"audio":1})).unwrap();
+    let original=s.state.active_sequence.unwrap();
+    let line=|text:&str,from:f64| text.split_whitespace().enumerate().map(move |(i,w)| {
+        let t=from+i as f64*0.12;
+        Word::new(w,Tick::from_seconds_f64(t),Tick::from_seconds_f64(t+0.1))
+    }).collect::<Vec<_>>();
+    let mut sources=Vec::new();
+    for i in 0..2 {
+        let path=dir.path().join(format!("take-{i}.wav"));
+        std::fs::write(&path,filmcraft_media::wav::write_wav16(&vec![0.0; 48000*5],1,48000)).unwrap();
+        let item=s.execute("file.import",json!({"paths":[path]})).unwrap()["items"][0].as_u64().unwrap();
+        let mut words=line("Design the brand identity.",0.4+i as f64*0.2);
+        words.extend(line("Choose a strong typeface.",2.0+i as f64*0.3));
+        s.execute("transcript.set",json!({"item":item,"transcript":Transcript{language:"en".into(),words,..Default::default()}})).unwrap();
+        sources.push(item);
+    }
+    s.execute("project.select",json!({"items":sources})).unwrap();
+    let before=s.project.clone();
+    let revision=s.revision;
+    let result=s.execute("transcript.assembleTakes",json!({"revision":revision,"choices":[0,0],"reviewAll":true})).unwrap();
+    assert_eq!(result["takes"],4);
+    let comparison=s.active_sequence().unwrap();
+    let clips=&comparison.audio_tracks[0].items;
+    assert_eq!(clips.len(),4);
+    assert_eq!(clips[0].end(),clips[1].start);
+    assert_eq!(clips[2].end(),clips[3].start);
+    assert_eq!(clips[2].start-clips[1].end(),Tick::from_seconds_f64(12.0));
+    assert_eq!(s.project.sequence(original),before.sequence(original));
+    s.undo().unwrap();
+    assert_eq!(s.project,before);
+}
+
+#[test]
+fn edit_transcript_words_leaves_source_timing_and_timeline_untouched() {
+    let (mut s, item, _) = session();
+    let start = s.active_sequence().unwrap().audio_tracks[0].items[0].source_in;
+    let time = |sec| (start + Tick::from_seconds_f64(sec)).0;
+    s.execute("transcript.set", json!({"item":item.0,"transcript":{"words":[
+        {"text":"mist","start":time(0.2),"end":time(0.5)},
+        {"text":"end","start":time(1.0),"end":time(1.3)}
+    ]}})).unwrap();
+    let original = s.active_sequence().unwrap().clone();
+    let stale = s.revision;
+    s.execute("transcript.editWord", json!({"revision": stale, "index":0,"text":"missed word"})).unwrap();
+    assert!(s.execute("transcript.editWord",json!({"revision":stale,"index":0,"text":"stale"})).is_err());
+    s.execute("transcript.editWord", json!({"revision":s.revision,"index":1,"text":"middle","mode":"after"})).unwrap();
+    assert_eq!(*s.active_sequence().unwrap(), original);
+    let transcript = &s.project.transcripts[&item];
+    assert_eq!(transcript.text(), "missed word middle end");
+    assert_eq!(transcript.words[0].start.0, time(0.2));
+    assert_eq!(transcript.words[1].end.0, time(0.5));
+    assert_eq!(transcript.words[3].start.0, time(1.0));
+    assert_eq!(transcript.words[3].end.0, time(1.3));
+    let current = s.revision;
+    assert!(s.execute("transcript.editWord", json!({"revision":current,"index":0,"text":"no gap","mode":"after"})).is_err());
+    let words = crate::transcript::sequence_words(&s);
+    let at = words[3].start.0 as f64 / filmcraft_time::TICKS_PER_SECOND as f64;
+    let until = words[3].end.0 as f64 / filmcraft_time::TICKS_PER_SECOND as f64;
+    assert!(s.execute("transcript.editWord", json!({"revision":s.revision,"index":3,"text":"end","startSeconds":0.0,"endSeconds":until})).is_err());
+    s.execute("transcript.editWord", json!({"revision":s.revision,"index":3,"text":"end","startSeconds":at+0.025,"endSeconds":until})).unwrap();
+    assert_eq!(crate::transcript::sequence_words(&s)[3].start, Tick::from_seconds_f64(at+0.025));
+    assert_eq!(*s.active_sequence().unwrap(), original);
+    let created = s.execute("transcript.createCaptions", json!({})).unwrap();
+    let track = s.active_sequence().unwrap().caption_track(filmcraft_project::TrackId(created["track"].as_u64().unwrap())).unwrap();
+    assert!(!track.style.background, "new transcript tracks default to clean captions");
+}

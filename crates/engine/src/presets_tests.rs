@@ -316,6 +316,15 @@ fn file_import_detects_and_integrates_prfpset() {
 
     let img = s.render_program(0.25).expect("render program with preset applied");
     assert!(!img.px.is_empty());
+
+    // Clip removal must not forget the imported library preset or modify its source file.
+    let index = item(&s, clips[0]).effects.iter().position(|e| e.effect == "black_white").unwrap();
+    s.execute("effects.remove", json!({"clip": clips[0].0, "index": index})).unwrap();
+    assert!(item(&s, clips[0]).effect("black_white").is_none());
+    assert!(s.presets.find("Sample Black and White").is_some());
+    assert_eq!(fs.read_file(path).unwrap(), SAMPLE_PRFPSET_XML.as_bytes());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(item(&s, clips[0]).effect("black_white").is_some());
 }
 
 #[test]
@@ -325,6 +334,33 @@ fn parse_prfpset_extracts_presets_cleanly() {
     assert_eq!(parsed.presets[0].name, "Sample Black and White");
     assert_eq!(parsed.presets[0].effects.len(), 1);
     assert_eq!(parsed.presets[0].effects[0].effect, "black_white");
+}
+
+#[test]
+fn premiere_lumetri_preset_maps_verified_ids_and_warns_about_a_lut() {
+    let xml = SAMPLE_PRFPSET_XML
+        .replace("ae.adbe black and white", "AE.ADBE Lumetri")
+        .replace("</Component>\n\t</VideoFilterComponent>",
+            r#"<Params><Param ObjectRef="7"/><Param ObjectRef="8"/><Param ObjectRef="9"/><Param ObjectRef="10"/></Params></Component></VideoFilterComponent>"#)
+        .replace("</PremiereData>", r#"
+            <VideoFilterParameter ObjectID="7"><ParameterID>20</ParameterID><Name>Saturation</Name><CurrentValue>82</CurrentValue></VideoFilterParameter>
+            <VideoFilterParameter ObjectID="8"><ParameterID>31</ParameterID><Name>Saturation</Name><CurrentValue>126</CurrentValue></VideoFilterParameter>
+            <VideoFilterParameter ObjectID="9"><ParameterID>11</ParameterID><Name>Localized control</Name><CurrentValue>1.25</CurrentValue></VideoFilterParameter>
+            <VideoFilterParameter ObjectID="10"><ParameterID>4</ParameterID><Name>Input LUT</Name><CurrentValue>External look</CurrentValue></VideoFilterParameter>
+            </PremiereData>"#);
+    let parsed = crate::presets::parse_file_detailed(xml.as_bytes()).unwrap();
+    assert!(parsed.skipped.is_empty());
+    assert!(parsed.warnings.iter().any(|w| w.contains("Input LUT")));
+    let e = &parsed.presets[0].effects[0];
+    assert_eq!(e.effect, "lumetri");
+    for (key, expected) in [("saturation", 82.0), ("creative_sat", 126.0), ("exposure", 1.25)] {
+        assert_eq!(e.param(key).and_then(|p| p.value.as_f64()), Some(expected));
+    }
+
+    let lut_only = xml.replace(r#"<Param ObjectRef="7"/><Param ObjectRef="8"/><Param ObjectRef="9"/>"#, "");
+    let parsed = crate::presets::parse_file_detailed(lut_only.as_bytes()).unwrap();
+    assert!(parsed.presets.is_empty(), "a LUT-only preset must not look imported");
+    assert!(parsed.skipped[0].effects.iter().any(|e| e.contains("Input LUT")));
 }
 
 #[test]

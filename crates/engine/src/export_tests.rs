@@ -82,6 +82,37 @@ fn an_export_does_not_read_the_monitors_source() {
     assert!(s.media.cached(items[0]).is_none(), "the export opened the monitors' source");
 }
 
+#[test]
+fn feedback_stacked_effects_export_has_picture_and_audio() {
+    let dir = Scratch::new("feedback-stacked-effects");
+    let source = dir.path("real-input.mp4");
+    crate::media_test_util::make_movie(Path::new(&source), filmcraft_media::DemoScene::Dunes, 640, 360, 24);
+    let (mut s, _, seq) = crate::media_test_util::session_with(&[Path::new(&source)]);
+    let v = s.active_sequence().unwrap().video_tracks[0].items[0].id.0;
+    for effect in ["lumetri", "gaussian_blur"] {
+        s.execute("effects.apply", json!({"clips":[v], "effect":effect})).unwrap();
+    }
+    s.execute("effects.setParam", json!({"clip":v,"effect":"lumetri","param":"exposure","value":0.5})).unwrap();
+    s.execute("effects.setParam", json!({"clip":v,"effect":"gaussian_blur","param":"blurriness","value":12.0})).unwrap();
+    for i in 0..3 {
+        let title = s.execute("graphics.newText", json!({"text":format!("Animated title {i}"),"frame":0,"seconds":1.0,"size":22,"position":[80,70+i*60]})).unwrap()["clip"].as_u64().unwrap();
+        for (frame, scale) in [(0, 85.0), (12, 110.0)] {
+            s.execute("effects.addKeyframe", json!({"clip":title,"effect":"motion","param":"scale","time":s.sequence_rate().tick_of(frame).0,"value":scale})).unwrap();
+        }
+    }
+    let out = dir.path("finished.mp4");
+    let start = std::time::Instant::now();
+    let result = s.execute("file.exportMedia", json!({"sequence":seq.0,"path":out,"format":"h264","wait":true})).unwrap();
+    assert!(result["result"].is_object(), "{result}");
+    let info = s.execute("file.import", json!({"paths":[out]})).unwrap();
+    let item = filmcraft_project::ItemId(info["items"][0].as_u64().unwrap());
+    let decoded = s.source(item).expect("finished MP4 must reopen");
+    assert!(decoded.info().video.is_some());
+    let audio = decoded.audio(4_800, 19_200, 48_000).unwrap();
+    assert!(audio.channels.iter().flatten().any(|v| v.abs() > 0.005), "output soundtrack must not be silent");
+    eprintln!("Exported one second of stacked effects, checked picture and audio, in {:?}", start.elapsed());
+}
+
 /// A scratch directory under the workspace `target/`, removed when dropped.
 struct Scratch(PathBuf);
 

@@ -51,7 +51,9 @@ pub(super) fn zoom_scrollbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rec
     if resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos().filter(|pos| !thumb.contains(*pos))
     {
+        let before = app.ui.timeline.target_scroll;
         jump(&mut app.ui.timeline, pos.x);
+        super::follow_horizontal_browse(app, ui.ctx(), bar.width(), before);
     }
     // (a drag is known to be one only after the pointer has moved: what was grabbed is what was
     // under the pointer when the button went down)
@@ -60,7 +62,9 @@ pub(super) fn zoom_scrollbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rec
     {
         let part = ZoomThumbPart::at(thumb, pos);
         if part == ZoomThumbPart::Beside {
+            let before = app.ui.timeline.target_scroll;
             jump(&mut app.ui.timeline, pos.x);
+            super::follow_horizontal_browse(app, ui.ctx(), bar.width(), before);
         }
         let mode = match part {
             ZoomThumbPart::Left => 1,
@@ -110,6 +114,9 @@ pub(super) fn zoom_scrollbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rec
         }
     }
     if resp.drag_stopped() {
+        if let Some(Drag::ZoomBar { start, mode: 0, .. }) = app.tl.drag {
+            super::follow_horizontal_browse(app, ui.ctx(), bar.width(), start);
+        }
         app.tl.drag = None;
     }
     crate::widgets::zoom_thumb_cursor(ui, &resp, thumb, matches!(app.tl.drag, Some(Drag::ZoomBar { mode: 1 | 2, .. })));

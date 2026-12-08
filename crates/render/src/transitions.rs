@@ -196,7 +196,11 @@ impl Tx<'_> {
 /// Evaluate `f(x, y)` at every pixel centre (x, y in pixels, +0.5 centres), in parallel.
 pub(crate) fn paint(w: usize, h: usize, f: impl Fn(f32, f32) -> [f32; 4] + Sync) -> Image {
     let mut out = Image::new(w, h);
+    let ctx = filmcraft_media::cancel::Context::current();
     out.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        if crate::cancelled_in(&ctx) {
+            return;
+        }
         let fy = y as f32 + 0.5;
         for x in 0..w {
             let c = f(x as f32 + 0.5, fy);
@@ -204,6 +208,29 @@ pub(crate) fn paint(w: usize, h: usize, f: impl Fn(f32, f32) -> [f32; 4] + Sync)
         }
     });
     out
+}
+
+#[test]
+fn a_cancelled_transition_stops_the_remaining_pixels_on_pool_threads() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let cancel = Arc::new(AtomicBool::new(false));
+    let calls = AtomicUsize::new(0);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+    pool.install(|| filmcraft_media::cancel::with_cancel(&cancel, || {
+        paint(480, 270, |_, _| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                cancel.store(true, Ordering::Release);
+            } else {
+                while !cancel.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+            [1.0; 4]
+        })
+    }));
+    let count = calls.load(Ordering::Relaxed);
+    assert!(count > 0 && count <= 480 * 3, "only rows already running may complete; rendered {count} pixels");
 }
 
 #[inline]

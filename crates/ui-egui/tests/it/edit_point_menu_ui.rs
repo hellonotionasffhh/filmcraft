@@ -138,3 +138,50 @@ fn the_clip_menu_scrolls_on_a_short_screen() {
     let r = d.rect(last);
     assert!(r[1] >= 0.0 && r[1] + r[3] <= height, "Join Through Edits scrolled into view: {r:?}");
 }
+
+fn linked_split_fixture(d: &mut Driver, clips: &[(&str, &str, i64)]) -> Vec<(ClipId, ClipId)> {
+    d.exec("file.newProject", json!({"name":"Timeline controls"}));
+    d.exec("file.newSequence", json!({"name":"Timeline","fps":25,"video":2,"audio":2,"width":32,"height":32}));
+    d.exec("file.newOfflineFile", json!({"name":"A/V","seconds":4,"fps":25,"video":true,"audio":true,"width":32,"height":32}));
+    let item = d.harness.state_mut().session.project.items.values().find(|i| i.as_media().is_some()).unwrap().id.0;
+    let placed = clips.iter().map(|(track,audio,frame)| {
+        let r = d.exec("timeline.place", json!({"item":item,"track":track,"audioTrack":audio,"frame":frame,"sourceIn":{"frame":25},"duration":{"frame":25}}));
+        (ClipId(r["clips"][0].as_u64().unwrap()), ClipId(r["clips"][1].as_u64().unwrap()))
+    }).collect();
+    d.frames(4);
+    placed
+}
+
+#[test]
+fn linked_edit_point_exposes_and_applies_j_and_l_cut() {
+    let mut d = Driver::new();
+    let clips = linked_split_fixture(&mut d, &[("V1","A1",0),("V1","A1",25)]);
+    let cut = d.seq().find_item(clips[1].0).unwrap().1.start;
+    for (name, direction) in [("J",-1),("L",1)] {
+        d.right_click(clips[1].0, 0.0);
+        assert!(d.has("timeline.editPointMenu.JCut") && d.has("timeline.editPointMenu.LCut"));
+        d.click(&format!("timeline.editPointMenu.{name}Cut"));
+        let q = d.seq();
+        assert_eq!(q.find_item(clips[1].0).unwrap().1.start,cut);
+        assert_eq!((q.find_item(clips[1].1).unwrap().1.start-cut).0.signum(),direction);
+        d.exec("edit.undo", json!({}));
+        d.frames(3);
+    }
+}
+
+#[test]
+fn downward_video_drag_on_an_occupied_track_exchanges_linked_media() {
+    let mut d=Driver::new();
+    let clips=linked_split_fixture(&mut d, &[("V1","A1",0),("V2","A2",0)]);
+    let q=d.seq();
+    let (v1,v2,a1,a2)=(q.video_tracks[0].id,q.video_tracks[1].id,q.audio_tracks[0].id,q.audio_tracks[1].id);
+    let r=d.rect(&format!("timeline.clip.{}",clips[1].0.0));
+    let dest=d.rect(&format!("timeline.clip.{}",clips[0].0.0));
+    let x=r[0]+r[2]/2.0;
+    d.ok("ui.drag",json!({"from":{"x":x,"y":r[1]+r[3]/2.0},"to":{"x":x,"y":dest[1]+dest[3]/2.0},"steps":12}));
+    d.frames(3);
+    let q=d.seq();
+    for (id,track) in [(clips[1].0,v1),(clips[1].1,a1),(clips[0].0,v2),(clips[0].1,a2)] {
+        assert_eq!(q.find_item(id).expect("both linked clips survive the drag").0,track);
+    }
+}

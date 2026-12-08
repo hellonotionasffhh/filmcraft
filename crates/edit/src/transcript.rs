@@ -235,7 +235,10 @@ pub fn find_pauses(words: &[SeqWord], min: Tick, keep: Tick, rate: FrameRate) ->
         if s2 < s {
             s2 += rate.frame_duration();
         }
-        let e2 = rate.snap(e);
+        let mut e2 = rate.snap(e);
+        if e2 > e {
+            e2 -= rate.frame_duration();
+        }
         if e2 > s2 {
             out.push(TimeRange::from_bounds(s2, e2));
         }
@@ -569,7 +572,14 @@ pub fn group_takes(sources:&[(ItemId,Arc<Transcript>)]) -> Vec<Vec<TakeSentence>
         let mut cursor=0usize;
         for sentence in take_sentences(*item,tr) {
             let mut best=None;
-            for (i,g) in groups.iter().enumerate() {
+            // Don't jump backwards and fold a recurring script line into an earlier scene.
+            // The immediately previous sentence is only a valid backward candidate for an
+            // adjacent retry in the same recording.
+            for (i,g) in groups.iter().enumerate().skip(cursor.saturating_sub(1)) {
+                let adjacent_retry=i+1==cursor&&g.last().is_some_and(|prev| {
+                    prev.item==*item&&sentence.start>=prev.end&&sentence.start-prev.end<=Tick::from_seconds_f64(3.0)
+                });
+                if i<cursor&&!adjacent_retry {continue;}
                 let a=&g[0].tokens;
                 let b=&sentence.tokens;
                 let n=a.len().max(b.len());
@@ -578,7 +588,7 @@ pub fn group_takes(sources:&[(ItemId,Arc<Transcript>)]) -> Vec<Vec<TakeSentence>
                 let d=take_distance(a,b);
                 if d>limit {continue;}
                 // Prefer the expected next sentence if two reference sentences tie.
-                let score=(d,i.abs_diff(cursor));
+                let score=(d,usize::from(adjacent_retry),i.abs_diff(cursor));
                 if best.as_ref().is_none_or(|(_,old)| score<*old) {best=Some((i,score));}
             }
             if let Some((i,_))=best {
@@ -600,6 +610,21 @@ mod personal_take_tests {
     fn transcript(text:&str)->Arc<Transcript>{
         Arc::new(Transcript { words:text.split_whitespace().enumerate().map(|(i,w)|
             filmcraft_project::Word::new(w,Tick::from_seconds_f64(i as f64*0.3),Tick::from_seconds_f64(i as f64*0.3+0.25))).collect(),..Default::default() })
+    }
+    #[test]
+    fn recurring_script_line_is_not_folded_into_an_earlier_group() {
+        let words="Talk about the logo. Design a bold shape. Talk about the logo.";
+        let groups=group_takes(&[(ItemId(1),transcript(words)),(ItemId(2),transcript(words))]);
+        assert_eq!(groups.len(),3);
+        assert!(groups.iter().all(|g|g.len()==2));
+        assert_eq!(groups[0][0].text,groups[2][0].text);
+        assert!(groups[2][0].start>groups[0][0].start);
+    }
+    #[test]
+    fn adjacent_retakes_in_one_recording_still_group() {
+        let groups=group_takes(&[(ItemId(1),transcript("Talk about the logo. Talk about the logo."))]);
+        assert_eq!(groups.len(),1);
+        assert_eq!(groups[0].len(),2);
     }
     #[test]
     fn minor_changes_match_and_unrelated_text_stays_separate() {

@@ -478,3 +478,37 @@ fn turning_animations_off_zooms_and_scrolls_in_one_step() {
     d.frames(2);
     assert!(animation_time(&mut d) > 0.0);
 }
+
+#[test]
+fn follow_scroll_is_optional_remembers_the_first_playhead_and_can_return() {
+    let mut d = Driver::demo();
+    let zoom = json!({"timeline": {"pps": 1200.0, "scroll": 0.0}});
+    d.exec("playhead.set", json!({"seconds": 0.5}));
+    let original = d.app().session.playhead();
+    d.ok("ui.set", zoom.clone());
+    d.frames(4);
+    d.wheel(0.4, -2400.0, 0.0, none());
+    assert_eq!(d.app().session.playhead(), original, "off by default");
+    assert!(!d.has("timeline.followScroll.origin"));
+    d.ok("ui.set", zoom.clone());
+    d.click("timeline.toggle.settings");
+    d.click("timeline.settings.followScroll");
+    d.ok("ui.key", json!({"key":"Escape"}));
+    d.frames(4);
+
+    d.wheel(0.25, 0.0, 50.0, none());
+    d.wheel(0.25, 0.0, -50.0, json!({"alt":true}));
+    assert_eq!(d.app().session.playhead(), original, "vertical and zoom gestures do not seek");
+    d.ok("ui.set", zoom);
+    d.frames(4);
+    d.wheel(0.4, -24.0, 0.0, none());
+    assert_eq!(d.app().session.playhead(), original, "already-visible playhead does not seek");
+    d.wheel(0.4, -2400.0, 0.0, none());
+    let first_browse = d.app().session.playhead();
+    assert!(first_browse > original && d.has("timeline.followScroll.origin"));
+    d.wheel(0.4, -2400.0, 0.0, none());
+    assert!(d.app().session.playhead() > first_browse);
+    d.click("timeline.followScroll.return");
+    assert_eq!(d.app().session.playhead(), original, "return goes to the first, not previous, browse position");
+    assert!(!d.has("timeline.followScroll.origin"));
+}

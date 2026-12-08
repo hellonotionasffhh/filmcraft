@@ -795,10 +795,17 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 .selected_text(if mixed_font { tl!("Mixed") } else { &family })
                 .width(170.0)
                 .height(400.0)
-                .show_ui(&mut vui, |ui| {
-                    for (f, _) in &fams {
-                        if ui.selectable_label(!mixed_font && *f == family, f).clicked() {
+                .show_search_ui(&mut vui, |ui, query, search| {
+                    cx.auto("font.search", search.rect, "Search fonts");
+                    let mut results = fams.iter().filter(|(font, _)| crate::legacy_dropdown::font_matches(font, query)).peekable();
+                    if results.peek().is_none() { ui.label(tl!("No matching fonts")); }
+                    for (f, _) in results {
+                        let option = ui.selectable_label(!mixed_font && *f == family, f);
+                        let visible = option.rect.intersect(ui.clip_rect());
+                        if visible.is_positive() { cx.auto(&format!("font.option.{f}"), visible, f); }
+                        if option.clicked() {
                             cx.set("font", json!(f));
+                            ui.close();
                         }
                     }
                 });

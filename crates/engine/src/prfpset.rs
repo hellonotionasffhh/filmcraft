@@ -391,6 +391,7 @@ fn parse_item<'a, 'input>(
                 dropped.extend(missing);
                 effects.push(instance);
             }
+            Err(message) if effect_id == "lumetri" => unsupported.push(format!("Lumetri Color: {message}")),
             Err(_) => unsupported.push(unsupported_name(match_name, &display)),
         }
     }
@@ -470,7 +471,8 @@ fn parse_component<'a, 'input>(
     let Some(params) = component.descendants().find(|n| n.tag_name().name() == "Params") else {
         return Ok((instance, dropped));
     };
-    let is_adbe = match_name.starts_with("AE.ADBE") || match_name.starts_with("ADBE");
+    let is_adbe = adobe_match_name(match_name);
+    let mut applied = 0;
     for param in params.children().filter(|n| n.tag_name().name() == "Param") {
         let index = param.attribute("Index").and_then(parse_usize).unwrap_or(0);
         let Some(node) = param.attribute("ObjectRef").and_then(|r| objects.get(r)).copied() else { continue };
@@ -492,9 +494,13 @@ fn parse_component<'a, 'input>(
         };
         if let Some(value) = parse_param(pdef, effect_id, raw.id, &raw, anchor_in) {
             instance.params.insert(target.to_string(), value);
+            applied += 1;
         } else {
             dropped.push(label());
         }
+    }
+    if effect_id == "lumetri" && applied == 0 && !dropped.is_empty() {
+        return Err(format!("no supported settings ({})", dropped.join(", ")));
     }
     Ok((instance, dropped))
 }
@@ -560,6 +566,7 @@ fn explicit_effect(match_name: &str) -> Option<&'static str> {
     let m = match_name.trim();
     let lower = m.to_ascii_lowercase();
     let id = match lower.as_str() {
+        "ae.adbe lumetri" | "adbe lumetri" | "ae.adbe lumetri color" | "adbe lumetri color" => "lumetri",
         "ae.adbe motion" => "motion",
         "ae.adbe opacity" => "opacity",
         "ae.adbe timeremap" | "ae.adbe time remapping" => "time_remap",
@@ -666,6 +673,12 @@ fn loose_effect_eq(a: &str, b: &str) -> bool {
 
 // ---------------------------------------------------------------- param mapping
 
+fn adobe_match_name(name: &str) -> bool {
+    let name = name.trim();
+    name.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("AE.ADBE"))
+        || name.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("ADBE"))
+}
+
 /// Resolve a Premiere parameter name or ID to an effect's parameter definition.
 fn resolve_param(
     def: &filmcraft_project::EffectDef,
@@ -676,7 +689,7 @@ fn resolve_param(
     name: &str,
     used: &HashSet<String>,
 ) -> Option<&'static str> {
-    if (match_name.starts_with("AE.ADBE") || match_name.starts_with("ADBE"))
+    if adobe_match_name(match_name)
         && let Some(target) = param_by_premiere_id(effect_id, id)
     {
         if target.is_empty() {
@@ -685,6 +698,12 @@ fn resolve_param(
         if def.param(target).is_some() && !used.contains(target) {
             return Some(target);
         }
+    }
+    // Lumetri has repeated labels (Saturation, Intensity, switches) in different
+    // groups and enumerates external Looks by a host-specific index. Only import
+    // its verified Premiere IDs rather than guessing by label or position.
+    if effect_id == "lumetri" {
+        return None;
     }
     let key = compact(name);
     if !key.is_empty() {
@@ -713,6 +732,33 @@ fn resolve_param(
 /// Stable Premiere parameter ids, for effects whose ids are known. `""` means "known, ignore".
 fn param_by_premiere_id(effect_id: &str, id: i32) -> Option<&'static str> {
     let target = match effect_id {
+        // Same verified parameter IDs as the Premiere project importer.
+        "lumetri" => match id {
+            3 => "basic_on",
+            7 => "temperature",
+            8 => "tint",
+            11 => "exposure",
+            12 => "contrast",
+            13 => "highlights",
+            14 => "shadows",
+            15 => "whites",
+            16 => "blacks",
+            20 => "saturation",
+            23 => "creative_on",
+            26 => "look_intensity",
+            28 => "faded_film",
+            29 => "sharpen",
+            30 => "vibrance",
+            31 => "creative_sat",
+            37 => "curves_on",
+            46 => "wheels_on",
+            50 => "vignette_on",
+            51 => "vignette_amount",
+            52 => "vignette_midpoint",
+            53 => "vignette_roundness",
+            54 => "vignette_feather",
+            _ => return None,
+        },
         "transform" => match id {
             1 => "anchor",
             2 => "position",
@@ -993,6 +1039,14 @@ fn param_synonyms(effect_id: &str, key: &str) -> Vec<&'static str> {
 fn parse_param(pdef: &ParamDef, effect_id: &str, premiere_id: i32, raw: &RawParam, anchor_in: i64) -> Option<Param> {
     let static_text = raw.static_value();
     let raw_keys = raw.keyframes.as_deref().map(raw_keyframes).unwrap_or_default();
+    if effect_id == "lumetri" {
+        match &pdef.kind {
+            ParamKind::Float { .. } if !static_text.and_then(parse_f64).is_some_and(f64::is_finite)
+                && !raw_keys.iter().any(|k| parse_f64(&k.value).is_some_and(f64::is_finite)) => return None,
+            ParamKind::Bool if !static_text.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "false" | "0" | "1")) => return None,
+            _ => {}
+        }
+    }
     match &pdef.kind {
         ParamKind::Float { min, max, .. } => {
             let base = static_text.and_then(parse_f64).unwrap_or_else(|| pdef.default.as_f64().unwrap_or(0.0));

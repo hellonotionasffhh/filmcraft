@@ -46,7 +46,34 @@ impl<'a> Dropdown<'a> {
         self
     }
 
-    pub(crate) fn show_ui<R>(mut self, ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> InnerResponse<Option<R>> {
+    pub(crate) fn show_ui<R>(self, ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> InnerResponse<Option<R>> {
+        self.show_body(ui, false, |ui, _| body(ui))
+    }
+
+    /// Editable popup search. Callers close the popup after choosing a result.
+    pub(crate) fn show_search_ui<R>(
+        self, ui: &mut Ui, body: impl FnOnce(&mut Ui, &str, &egui::Response) -> R,
+    ) -> InnerResponse<Option<R>> {
+        self.show_body(ui, true, |ui, id| {
+            let previous = ui.data(|d| d.get_temp::<String>(id));
+            let first = previous.is_none();
+            let mut query = previous.unwrap_or_default();
+            let search = crate::widgets::accessible_name(
+                ui.add(egui::TextEdit::singleline(&mut query).id(id).hint_text(tl!("Search fonts…")).desired_width(ui.available_width())),
+                tl!("Search fonts"),
+            );
+            if first {
+                search.request_focus();
+            }
+            ui.data_mut(|d| d.insert_temp(id, query.clone()));
+            ui.separator();
+            ScrollArea::vertical().max_height(ui.available_height()).show(ui, |ui| body(ui, &query, &search)).inner
+        })
+    }
+
+    fn show_body<R>(
+        mut self, ui: &mut Ui, interactive: bool, body: impl FnOnce(&mut Ui, egui::Id) -> R,
+    ) -> InnerResponse<Option<R>> {
         let name = self.selected.text().map(String::from).unwrap_or_default();
         let rtl = ui.style().right_to_left;
         self.selected.push_right(
@@ -82,26 +109,51 @@ impl<'a> Dropdown<'a> {
         let bounds = ui.ctx().content_rect();
         let room = (bounds.bottom() - response.rect.bottom()).max(response.rect.top() - bounds.top());
         let max_height = self.height.unwrap_or(ui.spacing().combo_height).min(room).max(0.0);
+        let search_id = response.id.with("search");
+        if interactive && response.clicked() {
+            ui.data_mut(|d| d.remove::<String>(search_id));
+        }
         let inner = Popup::menu(&response)
             .id(response.id.with("popup"))
             .width(response.rect.width())
-            .close_behavior(PopupCloseBehavior::CloseOnClick)
+            .close_behavior(if interactive { PopupCloseBehavior::CloseOnClickOutside } else { PopupCloseBehavior::CloseOnClick })
             .show(|ui| {
                 ui.set_min_width(ui.available_width());
                 // Unlike the stock combo, offer the full available height even if
                 // the list was small last frame (e.g. when a filter is cleared).
                 ui.set_max_height(max_height);
                 ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-                ScrollArea::vertical().max_height(max_height).show(ui, body).inner
+                if interactive {
+                    body(ui, search_id)
+                } else {
+                    ScrollArea::vertical().max_height(max_height).show(ui, |ui| body(ui, search_id)).inner
+                }
             })
             .map(|output| output.inner);
         InnerResponse { inner, response }
     }
 }
 
+/// Case-insensitive font filtering, supporting multi-word queries in any order.
+pub(crate) fn font_matches(family: &str, query: &str) -> bool {
+    if query.trim().is_empty() { return true; }
+    let family = family.to_lowercase();
+    query.split_whitespace().all(|word| family.contains(&word.to_lowercase()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_search_matches_words_without_case_or_order_constraints() {
+        assert!(font_matches("Source Sans Pro", " Pro source "));
+        assert!(font_matches("Noto Sans Devanagari", "deva Noto"));
+        assert!(font_matches("École Sans", "école"));
+        assert!(font_matches("Inter", "   "));
+        assert!(!font_matches("Inter", "mono"));
+        assert!(!font_matches("Noto Sans", "sans missing"));
+    }
 
     #[test]
     fn dropdown_keeps_the_panel_name_separate_from_its_current_value() {

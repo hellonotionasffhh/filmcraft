@@ -816,3 +816,88 @@ fn copy_paste_drops_transition_to_uncopied_neighbour() {
     assert!(!t.transitions.iter().any(|x| x.from == Some(pasted.id)), "the cut to the neighbour left behind is not pasted: {:?}", t.transitions);
     assert!(t.transitions.len() >= count, "the original transitions stay");
 }
+
+fn timeline_safety_fixture() -> (Session, u64) {
+    let mut s = Session::default();
+    s.execute("file.newProject", json!({"name": "Safe placement"})).unwrap();
+    s.execute("file.newSequence", json!({"name": "Timeline", "fps": 25, "video": 2, "audio": 2, "width": 32, "height": 32})).unwrap();
+    s.execute("file.newOfflineFile", json!({"name": "A/V", "seconds": 4, "fps": 25, "video": true, "audio": true, "width": 32, "height": 32})).unwrap();
+    let item = s.project.items.values().find(|i| i.as_media().is_some()).unwrap().id.0;
+    (s, item)
+}
+
+#[test]
+fn canvas_placement_uses_lowest_available_full_interval_without_overwriting() {
+    let (mut s, item) = timeline_safety_fixture();
+    for index in 0..3 {
+        s.execute("timeline.placeOnCanvas", json!({"item": item, "position": [16.0,16.0]})).unwrap();
+        let q = s.active_sequence().unwrap();
+        assert_eq!(q.video_tracks[index].items.len(), 1);
+        assert_eq!(q.audio_tracks[index].items.len(), 1);
+        assert_eq!(q.video_tracks.len(), 2.max(index + 1));
+    }
+    let end = s.active_sequence().unwrap().video_tracks[0].items[0].end();
+    s.set_playhead(end);
+    s.execute("timeline.placeOnCanvas", json!({"item": item, "position": [16.0,16.0]})).unwrap();
+    let q = s.active_sequence().unwrap();
+    assert_eq!(q.video_tracks.len(), 3, "reuse a free slot, not a new track");
+    assert_eq!(q.video_tracks[0].items.len(), 2);
+    assert_eq!(q.audio_tracks[0].items.len(), 2);
+    q.check().unwrap();
+}
+
+#[test]
+fn safe_downward_move_swaps_both_linked_pairs_and_is_one_undo() {
+    let (mut s, item) = timeline_safety_fixture();
+    let track = |lane: &str, audio: &str| json!({"item": item, "track": lane, "audioTrack": audio, "frame": 0});
+    let bottom = s.execute("timeline.place", track("V1", "A1")).unwrap();
+    let top = s.execute("timeline.place", track("V2", "A2")).unwrap();
+    let ids = |value: serde_json::Value| {
+        (ClipId(value["clips"][0].as_u64().unwrap()), ClipId(value["clips"][1].as_u64().unwrap()))
+    };
+    let (old_v, old_a) = ids(bottom);
+    let (new_v, new_a) = ids(top);
+    let q = s.active_sequence().unwrap();
+    let (v1,v2,a1,a2) = (q.video_tracks[0].id,q.video_tracks[1].id,q.audio_tracks[0].id,q.audio_tracks[1].id);
+    let before = s.project.clone();
+    let result = s.execute("timeline.move", json!({"moves": [
+        {"clip":new_v.0,"track":v1.0,"time":0},{"clip":new_a.0,"track":a1.0,"time":0}
+    ],"linked":false,"swapDown":true})).unwrap();
+    assert_eq!(result["overwritten"], json!([]));
+    for (clip, track) in [(new_v,v1),(new_a,a1),(old_v,v2),(old_a,a2)] {
+        assert_eq!(state(&s,clip),(track,Tick::ZERO));
+    }
+    s.active_sequence().unwrap().check().unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.project, before);
+}
+
+#[test]
+fn ambiguous_downward_move_leaves_project_unchanged() {
+    let (mut s,item) = timeline_safety_fixture();
+    for frame in [0, 15] {
+        s.execute("timeline.place", json!({"item":item,"track":"V1","frame":frame,"duration":{"frame":15},"audio":false})).unwrap();
+    }
+    let placed = s.execute("timeline.place", json!({"item":item,"track":"V2","frame":0,"duration":{"frame":30},"audio":false})).unwrap();
+    let before = s.project.clone();
+    assert!(s.execute("timeline.move", json!({"moves":[{"clip":placed["clips"][0],"track":"V1","time":0}],"swapDown":true})).is_err());
+    assert_eq!(s.project,before);
+}
+
+#[test]
+fn targeted_split_cut_changes_only_audio_at_the_requested_edit() {
+    let (mut s,item) = timeline_safety_fixture();
+    for frame in [0, 25] {
+        s.execute("timeline.place",json!({"item":item,"track":"V1","audioTrack":"A1","frame":frame,"sourceIn":{"frame":25},"duration":{"frame":25}})).unwrap();
+    }
+    let q = s.active_sequence().unwrap();
+    let (left,right)=(q.video_tracks[0].items[0].id,q.video_tracks[0].items[1].id);
+    let cut=q.video_tracks[0].items[1].start;
+    for (kind,delta) in [("J",-6),("L",6)] {
+        s.execute("timeline.splitCut",json!({"kind":kind,"left":left.0,"right":right.0})).unwrap();
+        let q=s.active_sequence().unwrap();
+        assert_eq!(q.video_tracks[0].items[1].start,cut);
+        assert_eq!(q.audio_tracks[0].items[1].start,cut+s.sequence_rate().tick_of(delta));
+        s.execute("edit.undo",json!({})).unwrap();
+    }
+}

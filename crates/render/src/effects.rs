@@ -116,7 +116,7 @@ fn median_radius(radius: f32, px_scale: f32, longest_side: usize) -> isize {
 }
 
 pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    if !e.enabled || img.w == 0 || img.h == 0 {
+    if !e.enabled || img.w == 0 || img.h == 0 || filmcraft_media::cancel::cancelled() {
         return;
     }
     if crate::vfx::apply(img, e, cx) {
@@ -141,7 +141,11 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             let clip = b(e, "clip");
             let frame = noise_frame_seed(cx);
             let w = img.w;
+            let ctx = filmcraft_media::cancel::Context::current();
             img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                if crate::cancelled_in(&ctx) {
+                    return;
+                }
                 for x in 0..w {
                     let p = &mut row[x * 4..x * 4 + 4];
                     let a = p[3];
@@ -791,9 +795,13 @@ fn box_rows(px: &mut [f32], w: usize, r: usize, repeat: bool) {
     if r == 0 {
         return;
     }
+    let ctx = filmcraft_media::cancel::Context::current();
     px.par_chunks_mut(w * 4).for_each_init(
         || vec![0f32; w * 4],
         |tmp, row| {
+            if crate::cancelled_in(&ctx) {
+                return;
+            }
             tmp.copy_from_slice(row);
             let inv = 1.0 / (2 * r + 1) as f32;
             let fetch = |i: isize| -> usize { if repeat { i.clamp(0, w as isize - 1) as usize } else { i as usize } };
@@ -866,14 +874,22 @@ pub(crate) fn gaussian_boxes(w: usize, h: usize, sigma_x: f32, sigma_y: f32) -> 
 /// Box passes of radii `rx` along rows, then `ry` along columns.
 pub(crate) fn box_blur(img: &mut Image, rx: &[u32], ry: &[u32], repeat_edge: bool) {
     for r in rx {
+        if filmcraft_media::cancel::cancelled() {
+            return;
+        }
         box_rows(&mut img.px, img.w, *r as usize, repeat_edge);
     }
-    if !ry.is_empty() {
+    if !ry.is_empty() && !filmcraft_media::cancel::cancelled() {
         let mut t = transpose(img);
         for r in ry {
+            if filmcraft_media::cancel::cancelled() {
+                return;
+            }
             box_rows(&mut t.px, t.w, *r as usize, repeat_edge);
         }
-        *img = transpose(&t);
+        if !filmcraft_media::cancel::cancelled() {
+            *img = transpose(&t);
+        }
     }
 }
 
@@ -924,7 +940,11 @@ pub(crate) fn directional_taps(img: &mut Image, dx: f32, dy: f32, steps: usize) 
     // Keep the exact bilinear coordinates and sum order from the reference, but
     // compute the horizontal coordinates once per column and vertical ones once per row.
     let xs: Vec<_> = (0..w).flat_map(|x| offsets.iter().map(move |&(ox, _)| coordinate(x, ox, w))).collect();
+    let ctx = filmcraft_media::cancel::Context::current();
     img.px.par_chunks_mut(w * 4).enumerate().for_each_init(Vec::new, |ys, (y, row)| {
+        if crate::cancelled_in(&ctx) {
+            return;
+        }
         ys.clear();
         ys.extend(offsets.iter().map(|&(_, dy)| {
             let (a, b, weight) = coordinate(y, dy, h);
@@ -972,7 +992,11 @@ fn directional_taps_reference(img: &mut Image, dx: f32, dy: f32, steps: usize) {
     }
     let src = img.clone();
     let w = img.w;
+    let ctx = filmcraft_media::cancel::Context::current();
     img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        if crate::cancelled_in(&ctx) {
+            return;
+        }
         for x in 0..w {
             let mut acc = [0f32; 4];
             for s in 0..steps {

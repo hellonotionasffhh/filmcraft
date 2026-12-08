@@ -218,8 +218,7 @@ fn analyze_silence(s:&mut Session,p:&Value)->Result<Value>{
         return Err(bad("transcript.analyzeSilence","Select a normal-speed, forward dialogue clip"));
     }
     let item=media_item(s,clip.item).ok_or_else(||bad("transcript.analyzeSilence","Select original dialogue media"))?;
-    let src=s.source(item).ok_or_else(||bad("transcript.analyzeSilence","Audio source unavailable"))?;
-    if !src.info().has_audio(){return Err(bad("transcript.analyzeSilence","No audio stream"));}
+    let provider=s.media.provider(s.project.clone(),s.services.clone());
     let sr=filmcraft_speech::SAMPLE_RATE;
     let offset=clip.source_in.to_units_floor(sr as i64).max(0);
     let n=clip.duration.to_units_floor(sr as i64).max(0) as usize;
@@ -227,7 +226,7 @@ fn analyze_silence(s:&mut Session,p:&Value)->Result<Value>{
     let end=clip.end();
     let rate=q.settings.frame_rate;
     let threshold=f64_p(p,"threshold").filter(|v|v.is_finite()).unwrap_or(-40.0).clamp(-80.0,-15.0) as f32;
-    let min=f64_p(p,"minSeconds").filter(|v|v.is_finite()).unwrap_or(0.8).clamp(0.2,10.0);
+    let min=f64_p(p,"minSeconds").filter(|v|v.is_finite()).unwrap_or(0.8).clamp(0.04,10.0);
     let keep=f64_p(p,"keepSeconds").filter(|v|v.is_finite()).unwrap_or(0.15).clamp(0.0,0.5);
     let auto=bool_p(p,"autoThreshold").unwrap_or(false);
     if n==0{return Err(bad("transcript.analyzeSilence","Empty audio range"));}
@@ -240,8 +239,12 @@ fn analyze_silence(s:&mut Session,p:&Value)->Result<Value>{
     let run=move||{
         let started=web_time::Instant::now();
         let result=(||->std::result::Result<String,String>{
+            use filmcraft_render::SourceProvider;
+            *speech_lock(&worker.progress.status)="Opening dialogue audio".into();
+            let src=provider.source(item).ok_or("Dialogue audio is unavailable. Relink the recording and try again.")?;
+            if !src.info().has_audio(){return Err("The selected recording has no audio stream.".into());}
             let mut levels=Vec::new();
-            let block=sr as usize*20;
+            let block=sr as usize*2;
             for pos in (0..n).step_by(block){
                 if worker.progress.cancel.load(Ordering::Relaxed){return Err("Silence analysis cancelled".into());}
                 let len=(n-pos).min(block);
@@ -275,11 +278,18 @@ fn analyze_silence(s:&mut Session,p:&Value)->Result<Value>{
 fn poll_silence(s:&mut Session){
     use std::sync::atomic::Ordering;
     let Some(p)=s.silence_job.as_ref()else{return};
-    let job=s.jobs.iter().find(|j|j.id==p.job);
-    if job.is_some_and(|j|!j.progress.finished.load(Ordering::Acquire)){return;}
-    let cancelled=job.is_none_or(|j|j.progress.cancel.load(Ordering::Relaxed));
+    let job=s.jobs.iter().find(|j|j.id==p.job).cloned();
+    if job.as_ref().is_some_and(|j|!j.progress.finished.load(Ordering::Acquire)){return;}
     let Some(p)=s.silence_job.take()else{return};
-    if cancelled||p.epoch!=s.document_epoch||p.revision!=s.revision{return;}
+    let Some(job)=job else{return};
+    if job.progress.cancel.load(Ordering::Relaxed) || p.epoch!=s.document_epoch || p.revision!=s.revision || Some(p.sequence)!=s.state.active_sequence {
+        if speech_lock(&p.output).take().is_some() {
+            let message=if job.progress.cancel.load(Ordering::Relaxed) {"Silence analysis cancelled; no cuts applied"} else {"Timeline changed during analysis. Analyze audio again."};
+            let elapsed=speech_lock(&job.result).as_ref().and_then(|v|v.as_ref().ok()).map_or(0.0,|v|v.seconds);
+            finish_speech_job(&job,Err(message.into()),elapsed);
+        }
+        return;
+    }
     let Some(ranges)=speech_lock(&p.output).take()else{return};
     s.silence_review=Some(SilenceReview{revision:p.revision,epoch:p.epoch,sequence:p.sequence,ranges});
 }
@@ -593,6 +603,84 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"item": item.0, "words": n}))
 }
 
+/// Editorial transcript changes alter project metadata only, never the recording or clip edges.
+fn edit_word(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "transcript.editWord";
+    if u64_p(p, "revision") != Some(s.revision) {
+        return Err(bad(CMD, "the transcript changed; select the word again"));
+    }
+    let index = u64_p(p, "index").and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| bad(CMD, "select a transcript word"))?;
+    let value = str_p(p, "text").unwrap_or("");
+    if value.len() > 2048 || value.chars().any(|ch| ch.is_control() && !ch.is_whitespace()) {
+        return Err(bad(CMD, "invalid transcript text"));
+    }
+    let pieces: Vec<_> = value.split_whitespace().map(str::to_owned).collect();
+    if pieces.is_empty() || pieces.len() > 32 {
+        return Err(bad(CMD, "enter between one and 32 words"));
+    }
+    let words = sequence_words(s);
+    let anchor = words.get(index).ok_or_else(|| bad(CMD, "no such transcript word"))?;
+    let (_, clip) = s.active_sequence().and_then(|q| q.find_item(anchor.clip))
+        .ok_or_else(|| bad(CMD, "the selected clip is missing"))?;
+    let source = s.project.transcripts.get(&anchor.item).ok_or_else(|| bad(CMD, "no saved transcript"))?;
+    let prior = source.words.get(anchor.index).ok_or_else(|| bad(CMD, "the selected word is missing"))?;
+    let clip_end = clip.source_in + Tick((clip.duration.0 as f64 * clip.speed).round() as i64);
+    let duration = Tick::from_seconds_f64(0.23 * pieces.len() as f64);
+    let mode = str_p(p, "mode").unwrap_or("replace");
+    let (mut from, mut to, splice) = match mode {
+        "replace" => (prior.start, prior.end, anchor.index..anchor.index + 1),
+        "before" => {
+            let limit = anchor.index.checked_sub(1).and_then(|i| source.words.get(i))
+                .map_or(clip.source_in, |word| word.end.max(clip.source_in));
+            ((prior.start - duration).max(limit), prior.start, anchor.index..anchor.index)
+        }
+        "after" => {
+            let limit = source.words.get(anchor.index + 1).map_or(clip_end, |word| word.start.min(clip_end));
+            (prior.end, (prior.end + duration).min(limit), anchor.index + 1..anchor.index + 1)
+        }
+        _ => return Err(bad(CMD, "unknown word edit mode")),
+    };
+    if p.get("startSeconds").is_some() || p.get("endSeconds").is_some() {
+        if mode != "replace" {
+            return Err(bad(CMD, "insert the missing words first, then adjust their timing"));
+        }
+        let at = |key| {
+            f64_p(p, key).filter(|t| t.is_finite() && *t >= (clip.start.0 as f64 / TICKS_PER_SECOND as f64)
+                && *t <= (clip.end().0 as f64 / TICKS_PER_SECOND as f64)).map(Tick::from_seconds_f64)
+                .ok_or_else(|| bad(CMD, "start and end must be inside the selected clip"))
+        };
+        let to_source = |t: Tick| clip.source_in + Tick(((t - clip.start).0 as f64 * clip.speed).round() as i64);
+        from = to_source(at("startSeconds")?).max(clip.source_in);
+        to = to_source(at("endSeconds")?).min(clip_end);
+        if anchor.index.checked_sub(1).and_then(|i| source.words.get(i)).is_some_and(|w| from < w.end)
+            || source.words.get(anchor.index + 1).is_some_and(|w| to > w.start)
+        {
+            return Err(bad(CMD, "timing must not overlap the surrounding words"));
+        }
+    }
+    if to <= from || to.0 - from.0 < pieces.len() as i64 {
+        return Err(bad(CMD, "there is no room between the surrounding words; correct the existing phrase instead"));
+    }
+    let n = pieces.len() as i64;
+    let speaker = prior.speaker;
+    let boundary = |i: i64| Tick((from.0 as i128 + (to.0 as i128 - from.0 as i128) * i as i128 / n as i128) as i64);
+    let mut next = (**source).clone();
+    next.words.splice(splice, pieces.into_iter().enumerate().map(|(i, text)| {
+        let i = i as i64;
+        let mut word = filmcraft_project::Word::new(text, boundary(i), boundary(i + 1));
+        word.speaker = speaker;
+        word
+    }));
+    next.check().map_err(|e| bad(CMD, e))?;
+    let item = anchor.item;
+    s.edit("Edit Transcript Text", move |p, _| {
+        p.transcripts.insert(item, Arc::new(next));
+        Ok(())
+    })?;
+    Ok(json!({"words": n}))
+}
+
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let items: Vec<ItemId> = match ids_p(p, "items").or_else(|| u64_p(p, "item").map(|i| vec![ItemId(i)])) {
         Some(v) => v.into_iter().filter_map(|i| media_item(s, i)).collect(),
@@ -797,35 +885,51 @@ fn assemble_takes(s:&mut Session,p:&Value)->Result<Value> {
     let groups=take_groups(s);
     let selected=p.get("choices").and_then(Value::as_array).ok_or_else(||bad(cmd,"Choose takes first"))?;
     if selected.len()!=groups.len() || selected.is_empty() {return Err(bad(cmd,"Take list changed; refresh comparison"));}
+    let review_all=bool_p(p,"reviewAll").unwrap_or(false);
     let mut chosen=Vec::new();
     for (g,choice) in groups.iter().zip(selected) {
         if choice.is_null(){continue;}
         let i=choice.as_u64().and_then(|n|usize::try_from(n).ok()).ok_or_else(||bad(cmd,"Invalid take index"))?;
-        chosen.push(g.get(i).ok_or_else(||bad(cmd,"Invalid take index"))?.clone());
+        let take=g.get(i).ok_or_else(||bad(cmd,"Invalid take index"))?;
+        chosen.push(if review_all {g.clone()} else {vec![take.clone()]});
     }
     if chosen.is_empty(){return Err(bad(cmd,"No takes selected"));}
     let settings=s.active_sequence().ok_or(EngineError::NoSequence)?.settings.clone();
     let rate=settings.frame_rate;
-    s.edit_group("Assemble Smart Takes",|s|{
+    let label=if review_all {"Build Take Comparison"} else {"Assemble Smart Takes"};
+    let title=if review_all {"Smart Takes — Comparison"} else {"Smart Takes — Rough Cut"};
+    s.edit_group(label,|s|{
         let id=s.edit("Create Smart Takes Sequence",|pr,st|{
-            let id=pr.new_sequence("Smart Takes — Rough Cut",settings,1,1,None);
+            let id=pr.new_sequence(title,settings,1,1,None);
             st.active_sequence=Some(id);
             if !st.open_sequences.contains(&id){st.open_sequences.push(id);}
             Ok(id)
         })?;
         let mut at=Tick::ZERO;
-        for take in &chosen {
-            let (video,audio)=s.project.source_streams(take.item);
-            let start=rate.snap(take.start);
-            let mut end=rate.snap(take.end);
-            if end<take.end{end+=rate.frame_duration();}
-            let dur=(end-start).max(rate.frame_duration());
-            s.execute("timeline.place",json!({"item":take.item.0,"track":if video{json!("V1")}else{Value::Null},"audioTrack":if audio{json!("A1")}else{Value::Null},"video":video,"audio":audio,"sourceIn":start.0,"duration":dur.0,"time":at.0,"insert":false}))?;
-            at+=dur;
+        let mut placed=0;
+        for (index,group) in chosen.iter().enumerate() {
+            if review_all && index>0 {at+=rate.snap_nearest(Tick::from_seconds_f64(12.0));}
+            for take in group {
+                let (video,audio)=s.project.source_streams(take.item);
+                let mut start=rate.snap(take.start);
+                if start>take.start {start-=rate.frame_duration();}
+                let start=start.max(Tick::ZERO);
+                let mut end=rate.snap(take.end);
+                if end<take.end {end+=rate.frame_duration();}
+                let dur=(end-start).max(rate.frame_duration());
+                let mut args=json!({"item":take.item.0,"video":video,"audio":audio,"sourceIn":start.0,"duration":dur.0,"time":at.0,"insert":false});
+                if video {args["track"]=json!("V1");}
+                if audio {args["audioTrack"]=json!("A1");}
+                let result=s.execute("timeline.place",args)?;
+                let right=result["clips"].as_array().into_iter().flatten().filter_map(Value::as_u64)
+                    .filter_map(|id|s.active_sequence()?.find_item(ClipId(id)).map(|(_,it)|it.end())).max();
+                at=right.ok_or_else(||bad(cmd,"A take could not be placed from its original recording"))?;
+                placed+=1;
+            }
         }
         s.set_playhead(Tick::ZERO);
         s.events.push(crate::Event::OpenSequence(id));
-        Ok(json!({"sequence":id.0,"takes":chosen.len()}))
+        Ok(json!({"sequence":id.0,"takes":placed,"groups":chosen.len()}))
     })
 }
 
@@ -849,6 +953,19 @@ fn create_captions(s: &mut Session, p: &Value) -> Result<Value> {
     if n == 0 {
         return Err(bad("transcript.createCaptions", "the active sequence has no usable transcribed words"));
     }
+    let style = p.get("newStyle").map(|value| {
+        let mut style = serde_json::from_value::<filmcraft_project::CaptionStyle>(value.clone())
+            .map_err(|e| bad("transcript.createCaptions", e.to_string()))?;
+        if style.font.len() > 256 || style.font_style.len() > 128 {
+            return Err(bad("transcript.createCaptions", "invalid caption font"));
+        }
+        if value.get("background").is_none() { style.background = false; }
+        style.size = style.size.clamp(4.0, 256.0);
+        style.margin = style.margin.clamp(0.0, 0.45);
+        style.line_spacing = style.line_spacing.clamp(0.8, 4.0);
+        style.outline = style.outline.clamp(0.0, 40.0);
+        Ok(style)
+    }).transpose()?;
     let format = str_p(p, "format").and_then(CaptionFormat::from_name).unwrap_or_default();
     let name = str_p(p, "name").unwrap_or("Transcript").to_string();
     let label = if target.is_some() { "Regenerate Captions" } else { "Create Captions" };
@@ -865,6 +982,7 @@ fn create_captions(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let tid = TrackId(ctx.alloc());
         let mut t = CaptionTrack::new(tid, name, format);
+        t.style = style.unwrap_or_else(|| filmcraft_project::CaptionStyle { background: false, ..Default::default() });
         t.captions = tx::blocks_to_captions(&blocks, ctx);
         q.caption_tracks.insert(0, t);
         st.caption_selection.clear();
@@ -999,7 +1117,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         spec("transcript.analyzeSilence","Analyze Silence", &[], r#"{"threshold":f?,"autoThreshold":bool?,"minSeconds":f?,"keepSeconds":f?}"#,has_seq,analyze_silence,false),
         spec("transcript.applySilence","Apply Reviewed Silence Cuts", &[],r#"{"indices":[n]}"#,has_seq,apply_silence,true),
-        spec("transcript.assembleTakes", "Assemble Smart Takes", &[], r#"{"revision":n,"choices":[n|null]}"#, has_seq, assemble_takes, true),
+        spec("transcript.assembleTakes", "Assemble Smart Takes", &[], r#"{"revision":n,"choices":[n|null],"reviewAll":bool?}"#, has_seq, assemble_takes, true),
         spec("transcript.applyReviewedCuts", "Apply Reviewed Transcript Cuts", &[], r#"{"revision":n,"sequence":id,"ranges":[{"start":tick,"end":tick}]}"#, has_transcript, apply_reviewed_cuts, true),
         spec("transcript.smartEdit", "Smart Edit", &["Sequence", "Transcript"],
             r#"{"transcribe":bool?,"pauses":bool?,"fillers":bool?,"captions":bool?,"voice":bool?,"loudness":bool?,"minSeconds":f?,"keepSeconds":f?,"model":str?}"#,
@@ -1010,6 +1128,7 @@ pub fn commands() -> Vec<CommandSpec> {
         spec("transcript.delete", "Delete Transcript", &["Sequence", "Transcript"], r#"{"items":[id]?}"#, has_transcripts, delete, true),
         spec("transcript.inspect", "Inspect Transcript", &[], r#"{"paragraphGapSeconds":f?}"#, always, inspect, false),
         spec("transcript.search", "Search Transcript", &[], r#"{"query":str}"#, always, search, false),
+        spec("transcript.editWord", "Correct or Insert Transcript Words", &[], r#"{"revision":n,"index":n,"text":str,"mode":"replace|before|after","startSeconds":f64?,"endSeconds":f64?}"#, has_transcript, edit_word, true),
         spec("transcript.generateBackground", "Transcribe in Background", &[], r#"{"items":[id]?,"item":id?,"sequence":bool?,"onlyMissing":bool?,"model":str?,"threads":n?,"language":str?,"diarize":bool?,"maxSpeakers":n?,"lowMemory":bool?,"smartEdit":object?}"#, can_transcribe, generate_background, false),
         spec("transcript.downloadBackground", "Download Speech Model in Background", &[], r#"{"model":str?}"#, can_download, download_background, false),
         spec("transcript.models", "List Speech Models", &[], "{}", always, models, false),

@@ -1,5 +1,6 @@
 //! Audio played ahead: playback mixes on its own thread into a ring buffer that stays
 //! [`LEAD_S`] ahead of the device, and the device callback only copies samples out of it.
+//! Repeated underruns allow a little extra lead until the next play, without changing the clock.
 //!
 //! Mixing (decoding AAC, effects, opening a clip's file at a cut) used to run inside the device
 //! callback, which has one I/O buffer (~10 ms) to return. On a busy Mac any stall there missed the
@@ -18,6 +19,16 @@ use std::time::Duration;
 /// How far ahead of the device the mixer keeps the ring (s). Edits made while playing are heard
 /// this much later.
 pub const LEAD_S: f64 = 0.2;
+/// Maximum lead on a playback that has already exhausted the audio ring.
+const RECOVERY_LEAD_S: f64 = 0.35;
+/// Skip a small startup underrun; only repeated missed audio asks for more buffering.
+const RECOVERY_TRIGGER_S: f64 = 0.04;
+
+fn lead_frames(sample_rate: u32, underruns: u64, missing_frames: u64) -> usize {
+    let recover = underruns >= 2 && missing_frames >= (sample_rate as f64 * RECOVERY_TRIGGER_S).max(1.0) as u64;
+    let seconds = if recover { RECOVERY_LEAD_S } else { LEAD_S };
+    ((sample_rate as f64 * seconds) as usize).max(BLOCK_FRAMES * 2)
+}
 /// Frames mixed per block on the mixing thread.
 pub const BLOCK_FRAMES: usize = 1024;
 /// Ceiling on mixed channels (large interfaces and aggregate devices stay well under it).
@@ -129,8 +140,8 @@ where
 {
     stats.reset();
     let ch = channels.clamp(1, MAX_CHANNELS);
-    let lead = ((sample_rate as f64 * LEAD_S) as usize).max(BLOCK_FRAMES * 2);
-    let ring = Arc::new(Ring::new(lead * ch));
+    let capacity = ((sample_rate as f64 * RECOVERY_LEAD_S) as usize).max(BLOCK_FRAMES * 2);
+    let ring = Arc::new(Ring::new(capacity * ch));
     let mut block = vec![0.0; BLOCK_FRAMES * ch];
     mix(start, &mut block, ch);
     ring.push(&block);
@@ -139,9 +150,11 @@ where
     let stop = Arc::new(AtomicBool::new(false));
     {
         let (ring, skip, stop) = (ring.clone(), skip.clone(), stop.clone());
+        let mix_stats = stats.clone();
         let body = move || {
             let mut cursor = start + BLOCK_FRAMES as i64;
             while !stop.load(Ordering::Acquire) {
+                let lead = lead_frames(sample_rate, mix_stats.underruns.load(Ordering::Relaxed), mix_stats.missing_frames.load(Ordering::Relaxed));
                 if ring.len() + block.len() > lead * ch {
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
@@ -185,9 +198,25 @@ where
             skip.fetch_add((n - have) as u64, Ordering::AcqRel);
         }
         let left = ring.len();
+        let lead = lead_frames(sample_rate, stats.underruns.load(Ordering::Relaxed), stats.missing_frames.load(Ordering::Relaxed));
         primed |= left + 2 * BLOCK_FRAMES * ch > lead * ch;
         if primed {
             stats.min_lead_frames.fetch_min((left / ch) as u64, Ordering::Relaxed);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_audio_lead_requires_repeated_real_dropouts_and_is_capped() {
+        assert_eq!(lead_frames(48_000, 0, 0), 9_600);
+        assert_eq!(lead_frames(48_000, 1, 4_800), 9_600);
+        assert_eq!(lead_frames(48_000, 3, 480), 9_600);
+        assert_eq!(lead_frames(48_000, 3, 2_400), 16_800);
+        assert_eq!(lead_frames(48_000, u64::MAX, u64::MAX), 16_800);
+        assert_eq!(lead_frames(1, 0, 0), BLOCK_FRAMES * 2);
+    }
 }

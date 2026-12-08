@@ -104,7 +104,7 @@ pub type Result<T> = std::result::Result<T, ExportError>;
 pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
-    pub cancel: AtomicBool,
+    pub cancel: Arc<AtomicBool>,
     pub finished: AtomicBool,
     pub status: Mutex<String>,
     pub error: Mutex<Option<String>>,

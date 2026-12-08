@@ -608,7 +608,41 @@ fn export_button_locks_and_cancels_during_active_export() {
     d.click("export.button");
     d.frames(2);
     assert!(prog.cancel.load(std::sync::atomic::Ordering::Relaxed), "the running export was cancelled");
+    assert!(d.ok("ui.elements", json!({"prefix":"export.button"})).as_array().unwrap().iter()
+        .any(|item| item["id"] == "export.button" && item["label"] == "Cancelling…"));
     assert_eq!(d.app().session.jobs.len(), jobs_before, "cancelling the active export does not dispatch another job");
+}
+
+#[test]
+fn queue_cancel_shows_cancelling_while_the_encoder_unwinds() {
+    use filmcraft_engine::{Job, export_tools::QueueStatus};
+    use std::sync::atomic::Ordering;
+    let mut d = Driver::new("queue-cancelling");
+    d.ok("ui.set", json!({"mode": "export"}));
+    d.frames(3);
+    let id = d.exec(
+        "export.queue.add",
+        json!({"preset": "Waveform Audio 48 kHz 16-bit", "path": d.path("cancel.wav"), "range": "custom", "startSeconds": 0.0, "endSeconds": 0.25}),
+    )["added"][0].as_u64().unwrap();
+    let job = Job { id: 901, label: "Export queued file".into(), progress: Default::default(), result: Default::default() };
+    d.app().session.jobs.push(job.clone());
+    {
+        let item = &mut d.app().session.export_queue.items[0];
+        item.status = QueueStatus::Encoding;
+        item.job = Some(job.id);
+    }
+    d.frames(3);
+    let cancel = format!("export.queue.item.{id}.cancel");
+    d.click(&cancel);
+    assert!(job.progress.cancel.load(Ordering::Relaxed));
+    assert!(d.ok("ui.elements", json!({"prefix":cancel})).as_array().unwrap().iter()
+        .any(|item| item["id"] == cancel && item["label"] == "Cancelling…"));
+    assert_eq!(d.queue()[0]["cancelling"], json!(true));
+    *job.result.lock().unwrap() = Some(Err("cancelled".into()));
+    job.progress.finished.store(true, Ordering::Relaxed);
+    d.frames(2);
+    assert_eq!(d.queue()[0]["status"], json!("cancelled"));
+    assert!(!d.has(&cancel));
 }
 
 /// #2749: with In/Out marks on the sequence, Export starts on Source In/Out (as Premiere does);

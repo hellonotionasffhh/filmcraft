@@ -125,6 +125,29 @@ pub(super) fn edit_point_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &
         }
     }
     ui.separator();
+    // Target this exact linked A/V cut, not an old clip selection or a different edit
+    // near the playhead. The Sequence menu retains the keyboard/workspace-independent route.
+    if let (Some(left), Some(right)) = (target.left, target.right)
+        && let (Some((lt, l)), Some((rt, r))) = (seq.find_item(left), seq.find_item(right))
+        && lt == rt
+        && seq.video_tracks.iter().any(|t| t.id == lt && !t.locked && t.enabled)
+        && l.enabled && r.enabled && l.link.is_some() && r.link.is_some()
+    {
+        let aligned = seq.audio_tracks.iter().filter(|t| !t.locked).any(|t| {
+            t.items.windows(2).any(|w| w[0].link == l.link && w[1].link == r.link && w[0].end() == l.end() && w[1].start == r.start)
+        });
+        for (kind, label) in [("J", tl!("J Cut (Audio Starts Earlier)")), ("L", tl!("L Cut (Audio Ends Later)"))] {
+            let resp = ui.add_enabled(aligned, egui::Button::new(label));
+            app.auto.add(&format!("timeline.editPointMenu.{kind}Cut"), resp.rect, label);
+            if resp.clicked() {
+                if let Err(err) = app.session.execute("timeline.splitCut", json!({"kind": kind, "left": left.0, "right": right.0})) {
+                    app.ui.status = err.to_string();
+                }
+                ui.close();
+            }
+        }
+        ui.separator();
+    }
     let label = tl!("Apply Default Transitions");
     let r = ui.add_enabled(app.session.is_enabled("trim.applyDefaultTransition"), egui::Button::new(label));
     app.auto.add("timeline.editPointMenu.applyDefaultTransitions", r.rect, label);

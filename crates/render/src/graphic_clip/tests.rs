@@ -505,3 +505,81 @@ fn style_runs_that_own_no_glyph_cost_no_colour_group() {
     assert!(t.elapsed() < std::time::Duration::from_secs(15), "{:?}", t.elapsed());
     assert!(ink_box(&img).is_some(), "the letter is still drawn");
 }
+
+#[test]
+fn grouped_animated_titles_composite_identically_from_tight_regions() {
+    use crate::blend::{composite, composite_at};
+    use crate::{Layer, LayerWant, RenderOptions, SourceMap, item_layer_ex};
+    use filmcraft_project::{ItemKind, Label, Project, SequenceSettings, TrackKind};
+    use filmcraft_time::{FrameRate, TimeRange};
+    let bench = std::env::var_os("FILMCRAFT_TITLE_BENCH").is_some();
+    let (w, h) = if bench { (1920, 1080) } else { (520, 420) };
+    let rate = FrameRate::FPS_25;
+    let mut project = Project::new("Animated titles");
+    let seq = project.new_sequence("Timeline", SequenceSettings { width: w, height: h, frame_rate: rate, ..Default::default() }, 6, 0, None);
+    for n in 0..6 {
+        let g = project.add_item("Title", Label::Rose, ItemKind::Graphic { width: w, height: h, rate }, None);
+        let mut item = project.make_track_item(g, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, rate.tick_of(48)), rate).unwrap();
+        let mut title = new_text_layer("Editable title", Vec2::new(55.0 + 42.0 * n as f64, 65.0 + 34.0 * n as f64), 34.0);
+        set(&mut title, "shadow", ParamValue::Bool(true));
+        item.effects.push(title);
+        let position = item.effect_mut("motion").unwrap().params.get_mut("position").unwrap();
+        position.put_keyframe(Tick::ZERO, ParamValue::Vec2(Vec2::new(w as f64 / 2.0, h as f64 / 2.0)));
+        position.put_keyframe(rate.tick_of(20), ParamValue::Vec2(Vec2::new(w as f64 / 2.0 + 14.0, h as f64 / 2.0 + 12.0)));
+        let opacity = item.effect_mut("opacity").unwrap();
+        let p = opacity.params.get_mut("opacity").unwrap();
+        p.put_keyframe(Tick::ZERO, ParamValue::Float(60.0));
+        p.put_keyframe(rate.tick_of(20), ParamValue::Float(97.0));
+        if n % 3 == 1 {
+            let modes = filmcraft_project::effect::BLEND_MODES;
+            opacity.params.get_mut("blend").unwrap().value = ParamValue::Choice(modes.iter().position(|m| *m == "Dissolve").unwrap() as u32);
+        }
+        project.sequence_mut(seq).unwrap().video_tracks[n].items.push(item);
+    }
+    let sequence = project.sequence(seq).unwrap();
+    let draw = |frame, allow_region| {
+        let mut image = Image::filled(w as usize, h as usize, [0.21, 0.37, 0.18, 1.0]);
+        let mut pixels = 0;
+        for tr in &sequence.video_tracks {
+            let t = rate.tick_of(frame);
+            let item = tr.item_at(t).unwrap();
+            match item_layer_ex(&project, sequence, item, t, RenderOptions::default(), &SourceMap::default(), LayerWant { tc: "", allow_region }).unwrap() {
+                Layer::Full { image: layer, opacity, blend, .. } => {
+                    assert!(!allow_region);
+                    pixels += layer.w * layer.h;
+                    composite(&mut image, &layer, opacity, blend);
+                }
+                Layer::Region { image: layer, x, y, opacity, blend } => {
+                    assert!(allow_region);
+                    pixels += layer.w * layer.h;
+                    composite_at(&mut image, &layer, x, y, opacity, blend);
+                }
+                Layer::Frame { .. } => panic!("title returned a video frame"),
+            }
+        }
+        (image, pixels)
+    };
+    for frame in [0, 7, 20] {
+        let (full, old_pixels) = draw(frame, false);
+        let (tight, new_pixels) = draw(frame, true);
+        assert!(new_pixels * 4 < old_pixels);
+        assert!(full.px.iter().zip(tight.px).all(|(a, b)| a.to_bits() == b.to_bits()), "frame {frame}");
+    }
+    if bench {
+        let measure = |region| {
+            let mut runs: Vec<_> = (0..21).map(|f| {
+                let now = std::time::Instant::now();
+                drop(std::hint::black_box(draw(f, region)));
+                now.elapsed().as_secs_f64() * 1000.0
+            }).collect();
+            runs.sort_by(f64::total_cmp);
+            runs[10]
+        };
+        for region in [false, true, true, false] {
+            eprintln!("title stack at 1080p, tight={region}: {:.3} ms median", measure(region));
+        }
+        let old = draw(0, false).1;
+        let new = draw(0, true).1;
+        eprintln!("layer pixels drawn at 1080p: {old} -> {new}");
+    }
+}

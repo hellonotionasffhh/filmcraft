@@ -231,6 +231,22 @@ fn presets_apply_save_and_delete() {
 }
 
 #[test]
+fn crisp_voice_preserves_dialogue_level_while_increasing_presence() {
+    let input = add(&tone(2.0, 260.0, 0.16), &tone(2.0, 4000.0, 0.018));
+    let (mut s, clips) = session_with(&[(input, 0.0)]);
+    let c = clips[0];
+    let dry = clip_out(&s, c);
+    s.execute("essentialSound.applyPreset", json!({"clips":[c.0], "type":"dialogue", "preset":"Crisp Voice"})).unwrap();
+    let wet = clip_out(&s, c);
+    let dry = &dry[0][SR as usize..];
+    let wet = &wet[0][SR as usize..];
+    let tilt = |x: &[f32]| db(tone_amp(x, 4000.0) / tone_amp(x, 260.0));
+    assert!(tilt(wet) - tilt(dry) > 1.5, "voice presence must change independently of level");
+    assert!(db(rms(wet) / rms(dry)).abs() < 3.0, "preset must not duck the test dialogue");
+    assert!(wet.iter().all(|x| x.is_finite() && x.abs() < 1.0));
+}
+
+#[test]
 fn auto_match_hits_the_target_loudness() {
     // quiet and loud speech, one with a repair/clarity chain, plus a preference target
     let quiet = speech(12.0, 0.05, |t| (t % 3.0) < 2.2);

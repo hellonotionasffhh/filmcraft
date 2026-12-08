@@ -383,6 +383,15 @@ impl Tokens {
     pub fn mono(size: f32) -> FontId {
         FontId::new(size, FontFamily::Monospace)
     }
+    /// Solid raised segment over the toolbar's recessed track, not a translucent backdrop.
+    pub(crate) fn toolbar_selection(&self) -> Color32 {
+        match self.kind {
+            ThemeKind::Dark => Color32::from_rgb(66, 66, 70),
+            ThemeKind::Medium => Color32::from_rgb(81, 81, 86),
+            ThemeKind::Light => Color32::WHITE,
+        }
+    }
+
     pub fn ui(size: f32) -> FontId {
         FontId::new(size, FontFamily::Proportional)
     }
@@ -550,8 +559,8 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
     v.window_stroke = Stroke::new(1.0, t.field_border);
     v.window_corner_radius = egui::CornerRadius::same(10);
     v.menu_corner_radius = egui::CornerRadius::same(8);
-    // Lightweight bounded shadow just for popups, never a backdrop pass over the editor.
-    v.popup_shadow = egui::epaint::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(if light { 38 } else { 105 }) };
+    // Flat window/popup separation. No backdrop sampling or softened shadow in the editor.
+    v.popup_shadow = egui::epaint::Shadow { offset: [0, 2], blur: 0, spread: 0, color: Color32::from_black_alpha(if light { 20 } else { 75 }) };
     v.window_shadow = v.popup_shadow;
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.corner_radius = egui::CornerRadius::same(t.radius_sm as u8);
@@ -632,7 +641,7 @@ mod tests {
         }
         for k in [ThemeKind::Dark, ThemeKind::Medium, ThemeKind::Light] {
             let t = Tokens::for_kind(k);
-            for (text, surface) in [(t.text, t.panel_bg), (t.text_faint, t.panel_bg), (t.text, t.field_bg), (t.tab_text, t.header_bg), (t.tab_text_active, t.hover)] {
+            for (text, surface) in [(t.text, t.panel_bg), (t.text_faint, t.panel_bg), (t.text, t.field_bg), (t.tab_text, t.header_bg), (t.tab_text_active, t.hover), (t.tab_text_active, t.toolbar_selection())] {
                 let (fg, bg) = (luminance(text), luminance(surface));
                 let contrast = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
                 assert!(contrast >= 4.5, "{k:?}: {text:?} on {surface:?} has contrast {contrast:.2}:1");

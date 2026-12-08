@@ -109,9 +109,13 @@ const W: usize = 96;
 const H: usize = 54;
 
 fn scene(specs: &[Spec]) -> (Project, ItemId, SourceMap) {
+    scene_sized(specs, W, H)
+}
+
+fn scene_sized(specs: &[Spec], w: usize, h: usize) -> (Project, ItemId, SourceMap) {
     let mut p = Project::new("regions");
     let mut map = SourceMap::default();
-    let seq = p.new_sequence("s", SequenceSettings { width: W as u32, height: H as u32, frame_rate: FPS, ..Default::default() }, specs.len(), 1, None);
+    let seq = p.new_sequence("s", SequenceSettings { width: w as u32, height: h as u32, frame_rate: FPS, ..Default::default() }, specs.len(), 1, None);
     for (track, spec) in specs.iter().enumerate() {
         let g =
             GeneratorSource::new(Generator::ColorMatte { color: [0.0, 0.0, 0.0, 1.0] }, spec.frame.width, spec.frame.height, FPS, Tick(10 * TICKS_PER_SECOND));
@@ -367,5 +371,76 @@ fn hdr_media_is_planned_for_the_gpu_with_its_colour_management() {
         let got = plan::execute_cpu(&plan);
         let max = got.px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(max < 1e-4, "{name}: plan differs from the reference by {max}");
+    }
+}
+
+#[test]
+fn preset_stack_skips_only_truly_occluded_layers_and_reuses_a_transparent_candidate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Calls<'a> {
+        map: &'a SourceMap,
+        first: ItemId,
+        last: ItemId,
+        lower: AtomicUsize,
+        upper: AtomicUsize,
+    }
+    impl SourceProvider for Calls<'_> {
+        fn source(&self, id: ItemId) -> Option<SharedSource> {
+            if id == self.first {
+                self.lower.fetch_add(1, Ordering::Relaxed);
+            } else if id == self.last {
+                self.upper.fetch_add(1, Ordering::Relaxed);
+            }
+            self.map.source(id)
+        }
+    }
+    let bench = std::env::var_os("FILMCRAFT_COVER_BENCH").is_some();
+    let (w, h) = if bench { (1920, 1080) } else { (W, H) };
+    for opaque in [true, false] {
+        let top = if opaque { card(w, h) } else { sticker(w, h, (w / 3, h / 4, w - 3, h - 5)) };
+        let specs = [
+            Spec { effect: Some("gaussian_blur"), ..Spec::new(camera(w, h)) },
+            Spec { effect: Some("gaussian_blur"), ..Spec::new(camera(w, h)) },
+            Spec { effect: Some("invert"), ..Spec::new(top) },
+        ];
+        let (mut p, seq, map) = scene_sized(&specs, w, h);
+        let tracks = &mut p.sequence_mut(seq).unwrap().video_tracks;
+        for tr in tracks.iter_mut().take(2) {
+            let f = tr.items[0].effect_mut("gaussian_blur").unwrap();
+            f.params.get_mut("blurriness").unwrap().value = ParamValue::Float(18.0);
+        }
+        let mut noise = find_effect("noise").unwrap().instance();
+        noise.params.get_mut("amount").unwrap().value = ParamValue::Float(7.0);
+        tracks[2].items[0].effects.push(noise);
+        let source = Calls {
+            map: &map,
+            first: tracks[0].items[0].item,
+            last: tracks[2].items[0].item,
+            lower: AtomicUsize::new(0),
+            upper: AtomicUsize::new(0),
+        };
+        let t = FPS.tick_of(9);
+        let opts = RenderOptions::default();
+        let actual = render_sequence(&p, seq, t, opts, &source);
+        let slow = reference(&p, seq, t, opts, &map);
+        same_bits(&actual, &slow, if opaque { "preset-covered lower tracks" } else { "transparent top retains all lower tracks" });
+        assert_eq!(source.lower.load(Ordering::Relaxed) == 0, opaque);
+        assert_eq!(source.upper.load(Ordering::Relaxed), 1, "top already rendered as the candidate");
+        if bench && opaque {
+            let measure = |optimized| {
+                let mut runs: Vec<_> = (0..9).map(|f| {
+                    let tick = FPS.tick_of(f);
+                    let now = std::time::Instant::now();
+                    let image = if optimized { render_sequence(&p, seq, tick, opts, &map) } else { reference(&p, seq, tick, opts, &map) };
+                    pool::recycle_f32(std::hint::black_box(image).px);
+                    now.elapsed().as_secs_f64() * 1e3
+                }).collect();
+                runs.sort_by(f64::total_cmp);
+                runs[4]
+            };
+            for optimized in [false, true, true, false] {
+                eprintln!("full 1080p stacked blur with opaque top video presets, optimized={optimized}: {:.3} ms median", measure(optimized));
+            }
+        }
     }
 }

@@ -39,6 +39,7 @@ pub(super) fn queue_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect
         for (i, it) in items.iter().enumerate() {
             let id = it["id"].as_u64().unwrap_or(0);
             let status = it["status"].as_str().unwrap_or("");
+            let cancelling = it["cancelling"].as_bool().unwrap_or(false);
             let frame = egui::Frame::NONE.fill(if i % 2 == 0 { t.row_alt } else { Color32::TRANSPARENT }).inner_margin(egui::Margin::same(6));
             let r = frame
                 .show(ui, |ui| {
@@ -48,6 +49,7 @@ pub(super) fn queue_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect
                     let preset = it["preset"].as_str().filter(|s| !s.is_empty()).unwrap_or(CUSTOM);
                     let (label, col) = match status {
                         "ready" => (tl!("Ready").to_string(), t.text_dim),
+                        "encoding" if cancelling => (tl!("Cancelling…").to_string(), t.text_dim),
                         "encoding" => (encoding.get(&id).cloned().unwrap_or_default(), t.accent),
                         "done" => (tl!("Done").to_string(), t.render_green),
                         "failed" => (tlf!("Failed: {e}", e = it["error"].as_str().unwrap_or("")), t.danger),
@@ -75,7 +77,7 @@ pub(super) fn queue_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect
                         b(ui, "up", "Up", i > 0 && status != "encoding", "export.queue.move", json!({"id": id, "by": -1}));
                         b(ui, "down", "Down", i + 1 < items.len(), "export.queue.move", json!({"id": id, "by": 1}));
                         if matches!(status, "ready" | "encoding") {
-                            b(ui, "cancel", "Cancel", true, "export.queue.cancel", json!({"id": id}));
+                            b(ui, "cancel", if cancelling { tl!("Cancelling…") } else { tl!("Cancel") }, !cancelling, "export.queue.cancel", json!({"id": id}));
                         } else {
                             b(ui, "retry", "Retry", true, "export.queue.retry", json!({"id": id, "start": true}));
                         }
@@ -108,9 +110,15 @@ pub(super) fn queue_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect
         action = Some(("export.queue.clear", json!({})));
     }
     reg.flush(app);
-    if let Some((cmd, p)) = action
-        && let Err(e) = app.session.execute(cmd, p)
-    {
-        app.ui.status = e.to_string();
+    if let Some((cmd, p)) = action {
+        if cmd == "export.queue.start" {
+            app.stop();
+            app.stop_source();
+        }
+        match app.session.execute(cmd, p) {
+            Err(e) => app.ui.status = e.to_string(),
+            Ok(_) if cmd == "export.queue.cancel" => ui.ctx().request_repaint(),
+            _ => {}
+        }
     }
 }

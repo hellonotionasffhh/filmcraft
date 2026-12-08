@@ -74,6 +74,7 @@ mod shared_docking_ui;
 mod slip_monitor_ui;
 mod source_drag_ui;
 mod source_playback_ui;
+mod smart_edit_ui;
 mod status_bar_ui;
 mod support;
 mod theme_surface_ui;

@@ -84,6 +84,13 @@ const DUPLICATE_FRAME_COLORS: [Color32; filmcraft_engine::sequence_tools::DUPLIC
 ];
 const SNAP_PX: f32 = 9.0;
 
+/// Keep the Mix row plus one usable audio track within the viewport when video tracks expand.
+fn max_video_split(track_height: f32, audio_row_height: f32, has_audio: bool) -> f32 {
+    let available = (track_height - DIVIDER_H).max(1.0);
+    let minimum_audio = MASTER_H + if has_audio { audio_row_height } else { 0.0 };
+    (1.0 - minimum_audio / available).clamp(0.1, 0.9)
+}
+
 /// Waveform peaks are kept per audio stream: (item, index into the media's `audio_streams`).
 pub type PeakKey = (ItemId, usize);
 
@@ -109,6 +116,10 @@ pub struct TlState {
     /// Source peak of each cached peak list (keyed by the list's address), for the waveform
     /// display gain: scanning the whole source per clip per frame cost more than drawing.
     peak_max: HashMap<PeakKey, (usize, f32)>,
+    /// Off by default: browsing doesn't seek until explicitly enabled.
+    follow_scroll: bool,
+    /// Temporary return anchors, one per tab, not saved into the project.
+    follow_scroll_origins: HashMap<ItemId, Tick>,
     zoom_anchor: Option<(f64, f32)>,
     /// The zoom (points a second) the video thumbnails are laid out at while the view is zooming (#1094).
     thumb_pps: Option<f64>,
@@ -133,6 +144,7 @@ impl TlState {
         self.duplicates = None;
         self.duplicates_pending = None;
         self.duplicates_done = Default::default();
+        self.follow_scroll_origins.clear();
     }
 }
 
@@ -335,7 +347,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         if counts.1>a {app.ui.timeline.a_scroll=f32::MAX;}
     }
-    let split_y = tracks_area.min.y + (tracks_area.height() - DIVIDER_H) * app.ui.timeline.split;
+    let split_limit = max_video_split(tracks_area.height(), app.ui.timeline.audio_track_h, !seq.audio_tracks.is_empty());
+    let shown_split = app.ui.timeline.split.clamp(0.1, split_limit);
+    let split_y = tracks_area.min.y + (tracks_area.height() - DIVIDER_H).max(1.0) * shown_split;
     let video_area = Rect::from_min_max(pos2(rect.min.x, tracks_area.min.y), pos2(content.max.x, split_y));
     let audio_area = Rect::from_min_max(pos2(rect.min.x, split_y + DIVIDER_H), pos2(content.max.x, tracks_area.max.y - MASTER_H));
     let vh = app.ui.timeline.video_track_h;
@@ -422,8 +436,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ctx.set_cursor_icon(CursorIcon::ResizeVertical);
     }
     if div_resp.dragged() {
-        let f = app.ui.timeline.split + div_resp.drag_delta().y / (tracks_area.height() - DIVIDER_H).max(1.0);
-        app.ui.timeline.split = f.clamp(0.1, 0.9);
+        let f = shown_split + div_resp.drag_delta().y / (tracks_area.height() - DIVIDER_H).max(1.0);
+        app.ui.timeline.split = f.clamp(0.1, split_limit);
     }
     // master track
     let master = Rect::from_min_max(pos2(rect.min.x, tracks_area.max.y - MASTER_H), pos2(content.max.x, tracks_area.max.y));
@@ -497,6 +511,52 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         super::timeline_captions::interact(app, ui, seq, caption_area, &layout);
     }
     let _ = TICKS_PER_SECOND;
+}
+
+/// Seek only for an explicit horizontal browse and only when the old playhead is offscreen.
+fn followed_browse_target(playhead: Tick, left: f64, width: f32, pps: f64, duration: Tick, rate: FrameRate) -> Option<Tick> {
+    if !left.is_finite() || !pps.is_finite() || pps <= 0.0 || width <= 0.0 || duration <= Tick::ZERO {
+        return None;
+    }
+    let right = left + f64::from(width) / pps;
+    let ph = playhead.seconds();
+    if (left..=right).contains(&ph) {
+        return None;
+    }
+    let mut first = rate.snap_nearest(Tick::from_seconds_f64(left));
+    if first.seconds() < left {
+        first += rate.frame_duration();
+    }
+    let last_time = right.min((duration - rate.frame_duration()).max(Tick::ZERO).seconds());
+    let mut last = rate.snap_nearest(Tick::from_seconds_f64(last_time));
+    if last.seconds() > last_time {
+        last -= rate.frame_duration();
+    }
+    if first > last {
+        return None; // only timeline padding (or less than one frame) is visible
+    }
+    let at = left + (right - left) * 0.05;
+    Some(rate.snap_nearest(Tick::from_seconds_f64(at)).clamp(first, last))
+}
+
+/// Called by the wheel, Hand tool and centre of the horizontal scrollbar, not by
+/// zoom, automatic edge scrolling, selection drags or vertical track browsing.
+fn follow_horizontal_browse(app: &mut FilmcraftApp, ctx: &egui::Context, width: f32, before: f64) {
+    if !app.tl.follow_scroll || app.transport_running() {
+        return;
+    }
+    let Some(id) = app.session.state.active_sequence else { return };
+    let Some(seq) = app.session.active_sequence() else { return };
+    let view = &app.ui.timeline;
+    let left = view.target_scroll.clamp(0.0, max_scroll(seq.duration().seconds(), width, view.pps));
+    if (left - before).abs() * view.pps < 0.5 {
+        return;
+    }
+    let original = app.session.playhead();
+    let Some(next) = followed_browse_target(original, left, width, view.pps, seq.duration(), seq.settings.frame_rate) else { return };
+    app.tl.follow_scroll_origins.entry(id).or_insert(original);
+    app.session.set_playhead(next);
+    ctx.request_repaint();
 }
 
 /// The timeline view's animated state: eases zoom and scroll toward their targets (or jumps
@@ -1383,5 +1443,37 @@ mod waveform_zone_tests {
         assert_eq!(waveform_zone_height(49.0), 47.0);
         // never smaller than the minimum
         assert_eq!(waveform_zone_height(4.0), 8.0);
+    }
+}
+
+#[cfg(test)]
+mod audio_visibility_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_video_growth_leaves_a_complete_audio_row_in_short_and_tall_timelines() {
+        for (height, audio_h) in [(160.0, 56.0), (225.0, 74.0), (520.0, 56.0)] {
+            let split = 0.80_f32.min(max_video_split(height, audio_h, true));
+            assert!((height - DIVIDER_H) * (1.0 - split) - MASTER_H >= audio_h - 0.01);
+        }
+        assert!(max_video_split(225.0, 56.0, false) > max_video_split(225.0, 56.0, true));
+    }
+}
+
+#[cfg(test)]
+mod follow_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn an_offscreen_playhead_follows_the_visible_time_without_seeking_into_padding() {
+        let rate = FrameRate::FPS_24;
+        let seconds = Tick::from_seconds_f64;
+        let target = followed_browse_target(seconds(1.0), 7.0, 400.0, 100.0, seconds(10.0), rate).unwrap();
+        assert!((7.0..=10.0).contains(&target.seconds()));
+        assert_eq!(rate.snap_nearest(target), target);
+        assert!(followed_browse_target(seconds(8.0), 7.0, 400.0, 100.0, seconds(10.0), rate).is_none());
+        assert!(followed_browse_target(seconds(1.0), 11.0, 400.0, 100.0, seconds(10.0), rate).is_none());
+        let back = followed_browse_target(seconds(8.0), 2.0, 100.0, 100.0, seconds(10.0), rate).unwrap();
+        assert!((2.0..=3.0).contains(&back.seconds()));
     }
 }

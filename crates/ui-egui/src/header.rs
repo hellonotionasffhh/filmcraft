@@ -1,4 +1,4 @@
-//! The header bar (Premiere 26 layout, 38 pt): Home and Import / Edit / Export on the left, the
+//! The compact editor toolbar (38 pt): Home and Import / Edit / Export on the left, the
 //! document title centred, the workspace name and quick actions on the right. On macOS the menus
 //! live in the native menu bar (set up by the app); elsewhere a compact in-window menu bar follows
 //! the mode tabs.
@@ -12,6 +12,8 @@ use crate::theme::Tokens;
 
 /// Height of the header bar. With `integrated_titlebar` it sits in the macOS title-bar strip.
 pub const HEIGHT: f32 = 38.0;
+const RIGHT_INSET: f32 = 12.0;
+const TOOL_PITCH: f32 = 32.0;
 
 /// Draws the header bar in `rect` and handles its clicks: Home, the mode tabs, the workspace name
 /// and its menu (the workspaces, then Reset to Saved Layout, Save Changes to this Workspace, Save as
@@ -42,35 +44,42 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if hresp.clicked() {
         app.ui.mode = Mode::Import;
     }
-    x = home.max.x + 16.0;
-    // Fixed hit targets; only the painted selection treatment animates.
-    for (m, label, shown) in [(Mode::Import, "Import", tl!("Import")), (Mode::Edit, "Edit", tl!("Edit")), (Mode::Export, "Export", tl!("Export"))] {
-        let active = app.ui.mode == m;
-        let galley = p.layout_no_wrap(shown.to_string(), Tokens::semibold(13.0), t.tab_text);
-        let r = Rect::from_min_size(pos2(x - 6.0, rect.min.y + 6.0), vec2(galley.size().x + 12.0, rect.height() - 12.0));
+    x = home.max.x + 10.0;
+    // Segmented command strip. The track is painted once: no texture, blur, or layout motion.
+    let modes = [(Mode::Import, "Import", tl!("Import")), (Mode::Edit, "Edit", tl!("Edit")), (Mode::Export, "Export", tl!("Export"))];
+    let segments = modes.map(|(mode, label, shown)| {
+        let text = p.layout_no_wrap(shown.to_string(), Tokens::semibold(12.0), t.tab_text);
+        let width = (text.size().x + 18.0).max(42.0);
+        (mode, label, text, width)
+    });
+    let track = Rect::from_min_size(pos2(x, rect.center().y - 13.0), vec2(segments.iter().map(|segment| segment.3).sum::<f32>() + 4.0, 26.0));
+    p.rect_filled(track, 7.0, t.field_bg);
+    p.rect_stroke(track, 7.0, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
+    x += 2.0;
+    for (mode, label, text, width) in segments {
+        let active = app.ui.mode == mode;
+        let r = Rect::from_min_size(pos2(x, track.top() + 2.0), vec2(width, track.height() - 4.0));
         let resp = ui.interact(r, egui::Id::unique(("mode", label)), Sense::click());
         app.auto.add(&format!("header.mode.{}", label.to_ascii_lowercase()), r, label);
         let col = if active || resp.hovered() { t.tab_text_active } else { t.tab_text };
-        let gw = galley.size().x;
         let selection = crate::theme::chrome_selection(ui.ctx(), resp.id.with("mode-selection"), active);
         if resp.is_pointer_button_down_on() {
-            p.rect_filled(r, t.radius_sm, t.pressed);
+            p.rect_filled(r, 5.0, t.pressed);
         } else if resp.hovered() {
-            p.rect_filled(r, t.radius_sm, t.hover);
+            p.rect_filled(r, 5.0, t.hover);
         }
-        if selection > 0.0 {
-            p.rect_filled(r, t.radius_sm, t.pill_active_bg.gamma_multiply(selection * 0.72));
-            let half = gw.min(15.0) * 0.5;
-            let y = r.bottom() - 2.0;
-            p.line_segment([pos2(r.center().x - half, y), pos2(r.center().x + half, y)], Stroke::new(1.5, t.tab_text_active.gamma_multiply(selection)));
+        if selection > 0.0 && !resp.is_pointer_button_down_on() {
+            p.rect_filled(r, 5.0, t.toolbar_selection().gamma_multiply(selection));
         }
-        p.galley_with_override_text_color(pos2(x, rect.center().y - galley.size().y / 2.0), galley, col);
+        let origin = r.center() - text.size() / 2.0;
+        p.galley_with_override_text_color(origin, text, col);
         crate::dock::paint_widget_focus(&p, &resp, &t);
         if resp.clicked() {
-            app.set_mode(m);
+            app.set_mode(mode);
         }
-        x += gw + 24.0;
+        x += width;
     }
+    x = track.right() + 10.0;
     let mut left_end = x;
     // In-window menus when there is no native menu bar.
     if app.ui.show_menu_bar {
@@ -84,11 +93,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     // Document title, centred
     let title = if app.session.is_dirty() { tlf!("{name} - Edited", name = app.session.project.name) } else { app.session.project.name.clone() };
-    // Right cluster: icons at ~38 pt pitch, then workspace name in caps.
-    let mut rx = rect.max.x - 14.0;
+    // The platform's title bar and keyboard routing are untouched.
+    let mut rx = rect.max.x - RIGHT_INSET;
     let mut btn = |ui: &mut egui::Ui, icon: Icon, id: &str, tip: &str, app: &mut FilmcraftApp| -> egui::Response {
         let r = Rect::from_center_size(pos2(rx - 14.0, rect.center().y), vec2(28.0, 28.0));
-        rx -= 38.0;
+        rx -= TOOL_PITCH;
         let resp = ui.interact(r, egui::Id::unique(("hdr", id)), Sense::click()).on_hover_text(tip);
         app.auto.add(&format!("header.{id}"), r, tip);
         if resp.is_pointer_button_down_on() || resp.hovered() {
@@ -112,7 +121,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         app.set_mode(Mode::Export);
     }
     // Quick Export: a popup with File Name & Location, a preset list and Export (Premiere 26)
-    let qx = rect.max.x - 14.0 - 4.0 * 38.0; // the fifth button from the right
+    let qx = rect.max.x - RIGHT_INSET - 4.0 * TOOL_PITCH; // the fifth button from the right
     if btn(ui, Icon::Export, "quickExport", tl!("Quick Export"), app).clicked() {
         app.ui.export.quick_open = !app.ui.export.quick_open;
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("quick-export-toggled"), true));
@@ -131,9 +140,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         crate::panels::settings::cycle_appearance(app, ui.ctx());
     }
     let ws_resp = btn(ui, Icon::Workspaces, "workspaces", tl!("Workspaces"), app);
-    // workspace name (caps)
-    let ws = crate::i18n::to_uppercase(crate::i18n::t(&app.ui.workspace));
-    let wg = p.layout_no_wrap(ws.clone(), Tokens::ui(11.0), t.text_dim);
+    // A workspace name reads like a title, not a toolbar command.
+    let ws = crate::i18n::t(&app.ui.workspace).to_string();
+    let wg = p.layout_no_wrap(ws.clone(), Tokens::semibold(11.0), t.text_dim);
     let wr = Rect::from_min_size(pos2(rx - wg.size().x + 10.0, rect.center().y - 10.0), vec2(wg.size().x + 8.0, 20.0));
     let wresp = ui.interact(wr, egui::Id::unique("hdr-ws-name"), Sense::click());
     app.auto.add("header.workspaceName", wr, &ws);
@@ -141,19 +150,23 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // Community: a labelled Discord button, always one click away.
     {
         let label = "Discord";
-        let g = p.layout_no_wrap(label.to_string(), Tokens::ui(12.0), Color32::WHITE);
+        let g = p.layout_no_wrap(label.to_string(), Tokens::ui(11.0), t.text_dim);
         let w = g.size().x + 34.0;
         let r = Rect::from_min_size(pos2(wr.min.x - w - 14.0, rect.center().y - 12.0), vec2(w, 24.0));
         let resp = ui.interact(r, egui::Id::unique("hdr-discord"), Sense::click()).on_hover_text(tl!("Join the ArtCraft Discord (discord.gg/artcraft)"));
         app.auto.add("header.discord", r, "Join the ArtCraft Discord");
-        ui.painter().rect_filled(r, 12.0, if resp.hovered() { t.accent_hover } else { t.accent });
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + 14.0, r.center().y), vec2(14.0, 14.0)), Icon::Chat, Color32::WHITE);
-        ui.painter().galley(pos2(r.min.x + 25.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        let ink = if resp.hovered() { t.text } else { t.text_dim };
+        if resp.hovered() || resp.is_pointer_button_down_on() {
+            p.rect_filled(r, t.radius_sm, if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
+        }
+        crate::dock::paint_widget_focus(&p, &resp, &t);
+        icons::paint(&p, Rect::from_center_size(pos2(r.min.x + 14.0, r.center().y), vec2(14.0, 14.0)), Icon::Chat, ink);
+        p.galley_with_override_text_color(pos2(r.min.x + 25.0, r.center().y - g.size().y / 2.0), g, ink);
         // Localized menus and user titles can be wider than English. Use the actual gap.
         let left = left_end + 12.0;
         let right = r.min.x - 12.0;
         if right > left + 40.0 {
-            let mut job = egui::text::LayoutJob::simple_singleline(title, Tokens::ui(14.0), t.tab_text_active);
+            let mut job = egui::text::LayoutJob::simple_singleline(title, Tokens::semibold(13.0), t.tab_text_active);
             job.wrap.max_width = right - left;
             job.wrap.max_rows = 1;
             let galley = p.layout_job(job);

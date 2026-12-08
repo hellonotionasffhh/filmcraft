@@ -24,3 +24,11 @@ mod timeline_trim_ui;
 mod caption_properties_ui;
 #[path = "it/transform_handles_ui.rs"]
 mod transform_handles_ui;
+#[path = "it/edit_point_menu_ui.rs"]
+mod edit_point_menu_ui;
+#[path = "it/smart_edit_ui.rs"]
+mod smart_edit_ui;
+#[path = "it/timeline_scroll_ui.rs"]
+mod timeline_scroll_ui;
+#[path = "it/export_ui.rs"]
+mod export_ui;

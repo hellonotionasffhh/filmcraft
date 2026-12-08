@@ -406,6 +406,7 @@ pub fn effect_cost_ms(id: &str) -> f64 {
         | "wave_warp"
         | "gaussian_blur"
         | "directional_blur"
+        | "radial_blur_clip"
         | "camera_blur"
         | "median"
         // M5.11 (multi-pass, multi-frame or analysis effects)
@@ -516,7 +517,7 @@ fn estimate_cost(project: &Project, seq: &Sequence, layers: &[Layer]) -> f64 {
             Layer::Transition(_, x, a, b) => {
                 let simple = matches!(x.effect.effect.as_str(), "cross_dissolve" | "dip_to_black" | "dip_to_white" | "non_additive_dissolve");
                 let sides: f64 = [a, b].iter().filter_map(|s| s.map(|it| layer_cost(project, it, px, !simple))).sum();
-                sides + if simple { 1.0 } else { 12.0 * px }
+                sides + if simple { 1.0 } else if x.effect.effect == "radial_blur" { 50.0 * px } else { 12.0 * px }
             }
         };
     }

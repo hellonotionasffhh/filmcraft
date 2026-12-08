@@ -293,6 +293,34 @@ fn cancelling_drops_the_batch_rendered_ahead() {
 }
 
 #[test]
+fn cancellation_during_a_frame_reaches_media_and_discards_the_batch() {
+    struct StopInRead<'a> {
+        source: &'a SourceMap,
+        cancel: &'a std::sync::atomic::AtomicBool,
+        reached_decoder: AtomicBool,
+    }
+    impl SourceProvider for StopInRead<'_> {
+        fn source(&self, item: ItemId) -> Option<SharedSource> {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.reached_decoder.store(filmcraft_media::cancel::cancelled(), Ordering::Relaxed);
+            self.source.source(item)
+        }
+    }
+    let settings = ExportSettings { format: Format::Mjpeg, path: tmp("cancel-during-render.mov"), include_audio: false, ..Default::default() };
+    let (project, sequence, map) = project();
+    pool(3).install(|| {
+        let progress = Progress::default();
+        let sources = StopInRead { source: &map, cancel: &progress.cancel, reached_decoder: AtomicBool::new(false) };
+        let mut ex = Exporter::new(project, sequence, &settings, &progress).unwrap();
+        ex.set_batch(4);
+        assert!(matches!(ex.step(&sources, &progress), Err(ExportError::Cancelled)));
+        assert!(sources.reached_decoder.load(Ordering::Relaxed), "a frame worker must see the live cancel flag");
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0);
+        assert!(!std::path::Path::new(&settings.path).exists(), "a cancelled render must not commit an export");
+    });
+}
+
+#[test]
 fn a_panic_while_rendering_ahead_is_an_error() {
     let s = ExportSettings { format: Format::Mjpeg, path: tmp("panic.mov"), include_audio: false, ..Default::default() };
     let (p, seq, m) = project();

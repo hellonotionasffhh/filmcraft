@@ -437,10 +437,11 @@ pub fn template_controls(
                     .selected_text(&fam)
                     .width(170.0)
                     .height(360.0)
-                    .show_ui(&mut vui, |ui| {
-                        for (f, _) in filmcraft_text::picker_families() {
+                    .show_search_ui(&mut vui, |ui, query, _| {
+                        for (f, _) in filmcraft_text::picker_families().into_iter().filter(|(f, _)| crate::legacy_dropdown::font_matches(f, query)) {
                             if ui.selectable_label(f == fam, &f).clicked() {
                                 set(json!(f), actions);
+                                ui.close();
                             }
                         }
                     });
@@ -770,9 +771,9 @@ fn replace_dialog(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 });
                 elems.push(("replaceFonts.from".into(), r.response.rect, "Replace".into()));
                 ui.label(tl!("with:"));
-                let r = crate::legacy_dropdown::Dropdown::from_id_salt("gfx-rf-to").selected_text(&d.to).width(160.0).height(360.0).show_ui(ui, |ui| {
-                    for (f, _) in filmcraft_text::picker_families() {
-                        ui.selectable_value(&mut d.to, f.clone(), &f);
+                let r = crate::legacy_dropdown::Dropdown::from_id_salt("gfx-rf-to").selected_text(&d.to).width(160.0).height(360.0).show_search_ui(ui, |ui, query, _| {
+                    for (f, _) in filmcraft_text::picker_families().into_iter().filter(|(f, _)| crate::legacy_dropdown::font_matches(f, query)) {
+                        if ui.selectable_value(&mut d.to, f.clone(), &f).clicked() { ui.close(); }
                     }
                 });
                 elems.push(("replaceFonts.to".into(), r.response.rect, "With".into()));
