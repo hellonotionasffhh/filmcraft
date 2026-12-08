@@ -508,6 +508,15 @@ fn build_effects() -> Vec<EffectDef> {
             BLUR,
             vec![ang("direction", "Direction", 0.0), fs("length", "Blur Length", 0.0, (0.0, 1000.0), (0.0, 20.0), "", 1)],
         ),
+        video(
+            "radial_blur_clip",
+            "Radial Blur (Clip)",
+            BLUR,
+            vec![
+                fs("angle", "Blur Angle", 15.0, (0.0, 180.0), (0.0, 90.0), "°", 1),
+                pt("center", "Center", f64::NAN, f64::NAN),
+            ],
+        ),
         video("sharpen", "Sharpen", BLUR, vec![fs("amount", "Sharpen Amount", 0.0, (0.0, 4000.0), (0.0, 100.0), "", 0)]),
         video(
             "unsharp_mask",

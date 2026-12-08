@@ -1,7 +1,7 @@
 //! Design tokens. Every widget reads colours/sizes from [`Tokens`] so themes apply everywhere.
 //!
-//! The default theme follows the look of Premiere Pro's current dark UI (values measured from
-//! black-box screenshots, see `plan/premiere/02-ui-ux.md`); fonts are Inter + JetBrains Mono (OFL).
+//! The original desktop layout and editing palette are preserved. Neutral chrome surfaces distinguish
+//! the window, toolbars, panels and fields. Fonts are Inter + JetBrains Mono (OFL).
 
 use std::sync::Arc;
 
@@ -154,10 +154,10 @@ impl Tokens {
         // Measured from Premiere 26 "Darkest" (plan/premiere/02-ui-ux.md §1).
         let dark = Tokens {
             kind,
-            app_bg: Color32::from_rgb(25, 25, 27),
-            header_bg: Color32::from_rgb(36, 36, 38),
-            panel_bg: Color32::from_rgb(36, 36, 38),
-            tab_bg: Color32::from_rgb(36, 36, 38),
+            app_bg: Color32::from_rgb(22, 22, 25),
+            header_bg: Color32::from_rgb(34, 34, 38),
+            panel_bg: Color32::from_rgb(29, 29, 33),
+            tab_bg: Color32::from_rgb(34, 34, 38),
             tab_text: Color32::from_rgb(0xb0, 0xb0, 0xb0),
             tab_text_active: Color32::from_rgb(0xd1, 0xd1, 0xd1),
             focus: Color32::from_rgb(0x57, 0x94, 0xec),
@@ -165,14 +165,14 @@ impl Tokens {
             accent_hover: Color32::from_rgb(0x3f, 0x7c, 0xe8),
             text: Color32::from_rgb(234, 234, 237),
             text_dim: Color32::from_rgb(0xb0, 0xb0, 0xb0),
-            text_faint: Color32::from_rgb(0x6e, 0x6e, 0x6e),
+            text_faint: Color32::from_rgb(145, 145, 151),
             icon: Color32::from_rgb(0xb0, 0xb0, 0xb0),
             icon_active: Color32::from_rgb(0xd1, 0xd1, 0xd1),
-            hover: Color32::from_rgb(0x2c, 0x2c, 0x2c),
-            pressed: Color32::from_rgb(0x4b, 0x4b, 0x4b),
-            field_bg: Color32::from_rgb(48, 48, 51),
-            field_border: Color32::from_rgb(0x30, 0x30, 0x30),
-            separator: Color32::from_rgb(0x30, 0x30, 0x30),
+            hover: Color32::from_rgb(47, 47, 53),
+            pressed: Color32::from_rgb(60, 60, 67),
+            field_bg: Color32::from_rgb(40, 40, 45),
+            field_border: Color32::from_rgb(65, 65, 71),
+            separator: Color32::from_rgb(46, 46, 51),
             row_alt: Color32::from_rgb(0x21, 0x21, 0x21),
             row_selected: Color32::from_rgb(0x33, 0x33, 0x33),
             hot_text: Color32::from_rgb(0x40, 0x96, 0xf3),
@@ -245,10 +245,14 @@ impl Tokens {
             ThemeKind::Dark => dark,
             ThemeKind::Medium => Tokens {
                 app_bg: Color32::from_rgb(20, 20, 20),
-                header_bg: Color32::from_rgb(0x32, 0x32, 0x32),
-                panel_bg: Color32::from_rgb(0x32, 0x32, 0x32),
-                tab_bg: Color32::from_rgb(0x32, 0x32, 0x32),
-                field_bg: Color32::from_rgb(0x22, 0x22, 0x22),
+                header_bg: Color32::from_rgb(57, 57, 62),
+                panel_bg: Color32::from_rgb(49, 49, 54),
+                tab_bg: Color32::from_rgb(56, 56, 61),
+                field_bg: Color32::from_rgb(42, 42, 47),
+                field_border: Color32::from_rgb(77, 77, 83),
+                separator: Color32::from_rgb(64, 64, 69),
+                text_faint: Color32::from_rgb(156, 156, 162),
+                pressed: Color32::from_rgb(76, 76, 84),
                 tl_bg: Color32::from_rgb(0x32, 0x32, 0x32),
                 tl_track_bg: Color32::from_rgb(0x32, 0x32, 0x32),
                 tl_track_bg_alt: Color32::from_rgb(0x32, 0x32, 0x32),
@@ -260,21 +264,21 @@ impl Tokens {
                 ..dark
             },
             ThemeKind::Light => Tokens {
-                app_bg: Color32::from_rgb(230, 230, 234),
-                header_bg: Color32::from_rgb(243, 243, 245),
-                panel_bg: Color32::from_rgb(248, 248, 250),
-                tab_bg: Color32::from_rgb(248, 248, 250),
+                app_bg: Color32::from_rgb(229, 229, 234),
+                header_bg: Color32::from_rgb(245, 245, 248),
+                panel_bg: Color32::from_rgb(252, 252, 253),
+                tab_bg: Color32::from_rgb(246, 246, 249),
                 tab_text: Color32::from_rgb(90, 90, 90),
                 tab_text_active: Color32::from_rgb(20, 20, 20),
                 text: Color32::from_rgb(34, 34, 34),
                 text_dim: Color32::from_rgb(90, 90, 90),
-                text_faint: Color32::from_rgb(140, 140, 140),
+                text_faint: Color32::from_rgb(105, 105, 113),
                 icon: Color32::from_rgb(60, 60, 60),
-                hover: Color32::from_rgb(210, 210, 210),
-                pressed: Color32::from_rgb(196, 196, 196),
-                field_bg: Color32::from_rgb(250, 250, 250),
-                field_border: Color32::from_rgb(218, 218, 223),
-                separator: Color32::from_rgb(200, 200, 200),
+                hover: Color32::from_rgb(232, 232, 237),
+                pressed: Color32::from_rgb(220, 220, 227),
+                field_bg: Color32::from_rgb(245, 245, 248),
+                field_border: Color32::from_rgb(213, 213, 221),
+                separator: Color32::from_rgb(223, 223, 230),
                 row_alt: Color32::from_rgb(224, 224, 224),
                 row_selected: Color32::from_rgb(170, 200, 240),
                 pill_active_bg: Color32::from_rgb(196, 196, 196),
@@ -544,9 +548,10 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
     v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     v.hyperlink_color = t.accent;
     v.window_stroke = Stroke::new(1.0, t.field_border);
-    v.window_corner_radius = egui::CornerRadius::same(8);
-    v.menu_corner_radius = egui::CornerRadius::same(6);
-    v.popup_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(140) };
+    v.window_corner_radius = egui::CornerRadius::same(10);
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    // Lightweight bounded shadow just for popups, never a backdrop pass over the editor.
+    v.popup_shadow = egui::epaint::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(if light { 38 } else { 105 }) };
     v.window_shadow = v.popup_shadow;
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.corner_radius = egui::CornerRadius::same(t.radius_sm as u8);
@@ -565,6 +570,7 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, t.tab_text_active);
     v.widgets.active.bg_fill = t.pressed;
     v.widgets.active.weak_bg_fill = t.pressed;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, t.focus);
     v.widgets.active.fg_stroke = Stroke::new(1.0, t.tab_text_active);
     v.widgets.open.bg_fill = t.hover;
     v.widgets.open.weak_bg_fill = t.hover;
@@ -573,9 +579,9 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
         s.spacing.interact_size.y = 24.0;
-        s.spacing.menu_margin = egui::Margin::same(4);
+        s.spacing.menu_margin = egui::Margin::same(6);
         s.text_styles.insert(TextStyle::Body, FontId::new(12.0, FontFamily::Proportional));
-        s.text_styles.insert(TextStyle::Button, FontId::new(12.0, FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Button, FontId::new(12.0, FontFamily::Name("medium".into())));
         s.text_styles.insert(TextStyle::Small, FontId::new(11.0, FontFamily::Proportional));
         s.text_styles.insert(TextStyle::Heading, FontId::new(15.0, FontFamily::Name("semibold".into())));
         s.text_styles.insert(TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace));
@@ -585,7 +591,21 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
 
 /// How long egui's fades and slides take (menus, collapsing sections, tooltips); 0 when
 /// Settings ▸ Appearance ▸ "Animate zoom, scrolling and menus" is off (#2325).
-pub const ANIMATION_TIME: f32 = 0.12;
+pub const ANIMATION_TIME: f32 = 0.14;
+
+/// Finish at the selected appearance immediately when motion is disabled. When enabled,
+/// animate only the painted header treatment, never the control bounds or panel pixels.
+pub(crate) fn chrome_selection(ctx: &egui::Context, id: egui::Id, selected: bool) -> f32 {
+    let time = ctx.global_style().animation_time;
+    if time <= 0.0 {
+        return if selected { 1.0 } else { 0.0 };
+    }
+    // Apply the curve to the interpolated value, not the direction, so reversing a
+    // quick series of clicks does not jump mid-transition.
+    let t = ctx.animate_bool_with_time(id, selected, time);
+    t * t * (3.0 - 2.0 * t)
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -599,6 +619,35 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         out.textures_delta.clear();
         ctx
+    }
+
+    #[test]
+    fn compact_chrome_labels_stay_readable_in_all_palettes() {
+        fn luminance(c: Color32) -> f64 {
+            fn linear(v: u8) -> f64 {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            }
+            0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+        }
+        for k in [ThemeKind::Dark, ThemeKind::Medium, ThemeKind::Light] {
+            let t = Tokens::for_kind(k);
+            for (text, surface) in [(t.text, t.panel_bg), (t.text_faint, t.panel_bg), (t.text, t.field_bg), (t.tab_text, t.header_bg), (t.tab_text_active, t.hover)] {
+                let (fg, bg) = (luminance(text), luminance(surface));
+                let contrast = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                assert!(contrast >= 4.5, "{k:?}: {text:?} on {surface:?} has contrast {contrast:.2}:1");
+            }
+        }
+    }
+
+    #[test]
+    fn chrome_selection_snaps_with_motion_disabled() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let id = egui::Id::new("test-chrome-selection");
+        assert_eq!(chrome_selection(&ctx, id, false), 0.0);
+        assert_eq!(chrome_selection(&ctx, id, true), 1.0);
+        assert_eq!(chrome_selection(&ctx, id, false), 0.0);
     }
 
     #[test]

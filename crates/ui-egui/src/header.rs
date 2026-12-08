@@ -20,7 +20,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, t.header_bg);
-    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, Color32::BLACK));
+    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.separator));
     let drag = ui.interact(rect, egui::Id::unique("header-drag"), Sense::click_and_drag());
     if drag.drag_started_by(egui::PointerButton::Primary) {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -34,27 +34,38 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let home = Rect::from_center_size(pos2(x + 10.0, rect.center().y), vec2(26.0, 26.0));
     let hresp = ui.interact(home, egui::Id::unique("hdr-home"), Sense::click()).on_hover_text(tl!("Home"));
     app.auto.add("header.home", home, "Home");
-    if hresp.hovered() {
-        p.rect_filled(home, 4.0, t.hover);
+    if hresp.is_pointer_button_down_on() || hresp.hovered() {
+        p.rect_filled(home, t.radius_sm, if hresp.is_pointer_button_down_on() { t.pressed } else { t.hover });
     }
+    crate::dock::paint_widget_focus(&p, &hresp, &t);
     icons::paint(&p, home.shrink(5.0), Icon::Home, if hresp.hovered() { t.text } else { t.text_dim });
     if hresp.clicked() {
         app.ui.mode = Mode::Import;
     }
     x = home.max.x + 16.0;
-    // Mode tabs (14 pt; active = primary text with a 2 pt underline under the label)
+    // Fixed hit targets; only the painted selection treatment animates.
     for (m, label, shown) in [(Mode::Import, "Import", tl!("Import")), (Mode::Edit, "Edit", tl!("Edit")), (Mode::Export, "Export", tl!("Export"))] {
         let active = app.ui.mode == m;
-        let galley = p.layout_no_wrap(shown.to_string(), Tokens::ui(14.0), if active { t.tab_text_active } else { t.tab_text });
+        let galley = p.layout_no_wrap(shown.to_string(), Tokens::semibold(13.0), t.tab_text);
         let r = Rect::from_min_size(pos2(x - 6.0, rect.min.y + 6.0), vec2(galley.size().x + 12.0, rect.height() - 12.0));
         let resp = ui.interact(r, egui::Id::unique(("mode", label)), Sense::click());
         app.auto.add(&format!("header.mode.{}", label.to_ascii_lowercase()), r, label);
         let col = if active || resp.hovered() { t.tab_text_active } else { t.tab_text };
         let gw = galley.size().x;
-        p.galley_with_override_text_color(pos2(x, rect.center().y - galley.size().y / 2.0), galley, col);
-        if active {
-            p.line_segment([pos2(x, rect.min.y + 29.0), pos2(x + gw, rect.min.y + 29.0)], Stroke::new(2.0, t.tab_text_active));
+        let selection = crate::theme::chrome_selection(ui.ctx(), resp.id.with("mode-selection"), active);
+        if resp.is_pointer_button_down_on() {
+            p.rect_filled(r, t.radius_sm, t.pressed);
+        } else if resp.hovered() {
+            p.rect_filled(r, t.radius_sm, t.hover);
         }
+        if selection > 0.0 {
+            p.rect_filled(r, t.radius_sm, t.pill_active_bg.gamma_multiply(selection * 0.72));
+            let half = gw.min(15.0) * 0.5;
+            let y = r.bottom() - 2.0;
+            p.line_segment([pos2(r.center().x - half, y), pos2(r.center().x + half, y)], Stroke::new(1.5, t.tab_text_active.gamma_multiply(selection)));
+        }
+        p.galley_with_override_text_color(pos2(x, rect.center().y - galley.size().y / 2.0), galley, col);
+        crate::dock::paint_widget_focus(&p, &resp, &t);
         if resp.clicked() {
             app.set_mode(m);
         }
@@ -80,9 +91,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         rx -= 38.0;
         let resp = ui.interact(r, egui::Id::unique(("hdr", id)), Sense::click()).on_hover_text(tip);
         app.auto.add(&format!("header.{id}"), r, tip);
-        if resp.hovered() {
-            ui.painter().rect_filled(r, 4.0, t.hover);
+        if resp.is_pointer_button_down_on() || resp.hovered() {
+            ui.painter().rect_filled(r, t.radius_sm, if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
         }
+        crate::dock::paint_widget_focus(ui.painter(), &resp, &t);
         icons::paint(ui.painter(), r.shrink(6.0), icon, if resp.hovered() { t.text } else { t.text_dim });
         resp
     };

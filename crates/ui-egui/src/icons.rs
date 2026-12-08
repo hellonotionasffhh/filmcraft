@@ -815,6 +815,7 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32, active: bool, t: &crate:
         t.icon
     };
     paint(ui.painter(), rect.shrink(size * 0.2), icon, col);
+    crate::dock::paint_widget_focus(ui.painter(), &resp, t);
     if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
 }
 

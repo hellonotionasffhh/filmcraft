@@ -144,3 +144,35 @@ fn a_long_message_ends_before_the_job_progress() {
     let cancelled = d.app().session.jobs.iter().find(|j| j.id == 901).map(|j| j.progress.cancel.load(Ordering::Relaxed));
     assert_eq!(cancelled, Some(true));
 }
+
+#[test]
+fn transcription_stage_is_visible_without_fake_percent_and_tasks_cancel_the_job() {
+    let mut d = Driver::new();
+    let job = Job { id: 902, label: "Transcribing small".into(), progress: Default::default(), result: Default::default() };
+    job.progress.total.store(1000, Ordering::Relaxed);
+    *job.progress.status.lock().unwrap() = "Loading speech model".into();
+    d.app().session.jobs.push(job.clone());
+    d.frames(3);
+    let (_, label) = d.element("status.job.label");
+    assert!(label.contains("Transcribing small") && label.contains("Loading speech model") && !label.contains('%'), "{label}");
+    *job.progress.status.lock().unwrap() = "Recognizing words".into();
+    job.progress.done.store(400, Ordering::Relaxed);
+    d.frames(3);
+    let (_, label) = d.element("status.job.label");
+    assert!(label.contains("Recognizing words") && label.contains("40%"), "{label}");
+
+    let (tasks, _) = d.element("status.jobs");
+    d.click(tasks.center());
+    let (cancel, _) = d.element("progress.cancel.902");
+    d.click(cancel.center());
+    assert!(job.progress.cancel.load(Ordering::Relaxed));
+    let (_, label) = d.element("status.job.label");
+    assert!(label.contains("Cancelling") && !label.contains('%'), "{label}");
+    *job.result.lock().unwrap() = Some(Err("Cancelled by the user".into()));
+    job.progress.finished.store(true, Ordering::Release);
+    d.frames(3);
+    let (_, label) = d.element("status.text");
+    assert!(label.contains("Transcribing small: Cancelled"), "{label}");
+    let (_, label) = d.element("progress.job.902");
+    assert!(label.ends_with("Cancelled"), "{label}");
+}

@@ -6,7 +6,7 @@ use std::f32::consts::PI;
 use super::dissolve::perceptual_luma;
 use super::wipe::angle_dir;
 use super::{
-    Tx, add_light, bell, blurred, disc_blur_with, disc_offsets, ease_in, ease_out, hash, line_blur, luma, mid_mix, mix, paint, smoothstep, spin_blur, taps,
+    Tx, add_light, bell, blurred, disc_blur_with, disc_offsets, ease_in, ease_out, hash, line_blur, luma, mid_mix, mix, paint, smoothstep, spin_angles, spin_blur, taps,
     zoom_blur,
 };
 use crate::image::Image;
@@ -186,21 +186,22 @@ pub(super) fn apply(id: &str, t: &Tx) -> Option<Image> {
             let ang = max * env;
             let n = taps(ang * w.max(h) * 0.5);
             let (ra, rb) = (max * 0.25 * ease_in(p), -max * 0.25 * (1.0 - ease_out(p)));
+            let (r_a, r_b) = ((-ra).sin_cos(), (-rb).sin_cos());
+            let angles = spin_angles(ang, n);
             paint(t.w, t.h, |x, y| {
-                let rot = |r: f32| {
-                    let (s, c) = (-r).sin_cos();
+                let rot = |(s, c): (f32, f32)| {
                     let (ux, uy) = (x - cx, y - cy);
                     (cx + ux * c - uy * s, cy + ux * s + uy * c)
                 };
                 let a = if k < 1.0 {
-                    let (sx, sy) = rot(ra);
-                    spin_blur(t.a, sx, sy, cx, cy, ang, n)
+                    let (sx, sy) = rot(r_a);
+                    spin_blur(t.a, sx, sy, cx, cy, &angles)
                 } else {
                     [0.0; 4]
                 };
                 let b = if k > 0.0 {
-                    let (sx, sy) = rot(rb);
-                    spin_blur(t.b, sx, sy, cx, cy, ang, n)
+                    let (sx, sy) = rot(r_b);
+                    spin_blur(t.b, sx, sy, cx, cy, &angles)
                 } else {
                     [0.0; 4]
                 };

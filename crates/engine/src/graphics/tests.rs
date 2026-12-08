@@ -2,7 +2,7 @@ use serde_json::json;
 
 use crate::Session;
 use filmcraft_project::graphic::{LayerContent, eval_layer, layer_indices};
-use filmcraft_project::{ClipId, ItemKind};
+use filmcraft_project::{ClipId, ItemKind, ParamValue};
 use filmcraft_time::Tick;
 
 fn demo() -> Session {
@@ -262,6 +262,56 @@ fn set_with_clips_changes_every_listed_graphic_in_one_undo_step() {
     let before = s.project.clone();
     assert!(s.execute("graphics.set", json!({"clips": [clips[0], clips[1]], "layer": 1, "props": {"font": "Inter"}})).is_err());
     assert_eq!(s.project, before);
+}
+
+/// Layer styling in one graphic must not change other layers or rewrite their text.
+#[test]
+fn set_on_selected_text_layers_is_atomic_and_keeps_their_distinct_text() {
+    let mut s = demo();
+    let clip = s.execute("graphics.newText", json!({"text": "First", "size": 60})).unwrap()["clip"].as_u64().unwrap();
+    s.execute("graphics.newText", json!({"clip": clip, "text": "Second", "size": 80})).unwrap();
+    s.execute("graphics.newText", json!({"clip": clip, "text": "Third", "size": 100})).unwrap();
+    s.execute("graphics.newShape", json!({"clip": clip, "shape": "rectangle"})).unwrap();
+    let before = s.project.clone();
+    let undo = s.history.undo.len();
+    let props = json!({"font": "Inter", "font_style": "Italic", "size": 140, "fill_color": "#ff0000", "shadow": true, "shadow_blur": 12});
+    s.execute("graphics.set", json!({"clip": clip, "layers": [0, 1, 0], "props": props})).unwrap();
+    let after = s.project.clone();
+    {
+        let (_, it) = s.active_sequence().unwrap().find_item(ClipId(clip)).unwrap();
+        let indices = layer_indices(&it.effects);
+        let prop = |n: usize, k: &str| it.effects[indices[n]].param(k).unwrap().value_at(Tick::ZERO);
+        for (i, own_text) in ["First", "Second"].into_iter().enumerate() {
+            assert_eq!(prop(i, "text"), ParamValue::Text(own_text.into()));
+            assert_eq!(prop(i, "font"), ParamValue::Text("Inter".into()));
+            assert_eq!(prop(i, "font_style"), ParamValue::Text("Italic".into()));
+            assert_eq!(prop(i, "size"), ParamValue::Float(140.0));
+            assert_eq!(prop(i, "fill_color"), ParamValue::Color([1.0, 0.0, 0.0, 1.0]));
+            assert_eq!(prop(i, "shadow").as_bool(), Some(true));
+            assert_eq!(prop(i, "shadow_blur"), ParamValue::Float(12.0));
+        }
+        assert_eq!(prop(2, "text"), ParamValue::Text("Third".into()));
+        assert_eq!(prop(2, "size"), ParamValue::Float(100.0));
+        assert_eq!(prop(2, "shadow").as_bool(), Some(false));
+    }
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo for every selected text layer");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.project, before);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(s.project, after);
+    for p in [
+        json!({"clip": clip, "layers": [0, 3], "props": {"size": 50}}),
+        json!({"clip": clip, "layers": [0, 99], "props": {"size": 50}}),
+        json!({"clip": clip, "layers": [-1], "props": {"size": 50}}),
+        json!({"clip": clip, "layers": [], "props": {"size": 50}}),
+        json!({"clip": clip, "layer": 0, "layers": [0, 1], "props": {"size": 50}}),
+        json!({"clip": clip, "layers": [0, 1], "props": {"text": "Replacement"}}),
+        json!({"clip": clip, "layers": [0, 1], "props": {"position": [5, 5]}}),
+        json!({"clip": clip, "layers": [0, 1], "props": {"fill_color": "#00ff00", "size": "invalid"}}),
+    ] {
+        assert!(s.execute("graphics.set", p.clone()).is_err(), "{p}");
+        assert_eq!(s.project, after, "{p} must not change anything");
+    }
 }
 
 #[test]

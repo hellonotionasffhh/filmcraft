@@ -4,6 +4,15 @@ FilmCraft keeps captions on **caption tracks** in the sequence, shown in their o
 video tracks (as Premiere does). Caption tracks are saved in the `.fcproj` (project format
 version 2; version 1 projects open with no caption tracks).
 
+## Create or regenerate from a transcript
+
+In **Text → Transcript → Create captions**, set the line and word limits, duration, and gap.
+Click a preview row to view the proposed cue at its position in the Program monitor.
+**New caption track** leaves existing captions alone. To regenerate captions without running
+speech recognition again, choose **Replace** with an unlocked caption track and click
+**Regenerate captions**. It replaces the cues using the saved sequence transcript, keeps the
+track and its style, and can be undone in one step.
+
 ## Model
 
 - **Caption track** (`CaptionTrack`, `crates/project/src/caption.rs`): name, format (`Subtitle`,

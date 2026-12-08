@@ -347,8 +347,11 @@ fn press(
                             actions.push(("graphics.selectLayer".into(), json!({"clip": v.clip.0, "layers": layers})));
                         }
                         *drag = Some(DragState { kind: DragKind::Move, clip: v.clip, layer: v.layer, start: p });
-                    } else if tool == Tool::Selection && let Some(clip) = sel_clip {
-                        *drag = Some(DragState { kind: DragKind::Marquee, clip, layer: 0, start: p });
+                    } else if tool == Tool::Selection && !views.is_empty() {
+                        if editing.is_some() {
+                            end_edit(app, ui);
+                        }
+                        *drag = Some(DragState { kind: DragKind::Marquee, clip: sel_clip.unwrap_or(ClipId(0)), layer: 0, start: p });
                     }
                 }
                 Tool::Rectangle | Tool::Ellipse => {
@@ -373,6 +376,34 @@ fn move_group<'a>(app: &FilmcraftApp, views: &'a [LayerView], pressed: Option<&'
     let selected = if Some(d.clip) == sel_clip && sel_layers.contains(&d.layer) { sel_layers } else { std::slice::from_ref(&pressed.layer) };
     let group = filmcraft_engine::graphics::expand_stacked_layers(&app.session, d.clip, selected);
     views.iter().filter(|x| x.clip == d.clip && group.contains(&x.layer)).collect()
+}
+
+/// Include the drawn layer quad, not the empty corners of its axis-aligned bounding box.
+fn marquee_hits(r: Rect, q: &[Pos2; 4]) -> bool {
+    if !r.intersects(Rect::from_points(q)) {
+        return false;
+    }
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+    // Rectangle axes were tested above; a transformed rectangle has just two more edge normals.
+    [q[1] - q[0], q[3] - q[0]].iter().all(|edge| {
+        let axis = vec2(-edge.y, edge.x);
+        let bounds = |points: &[Pos2; 4]| points.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+            let projected = p.to_vec2().dot(axis);
+            (lo.min(projected), hi.max(projected))
+        });
+        let (rlo, rhi) = bounds(&corners);
+        let (qlo, qhi) = bounds(q);
+        rlo <= qhi && qlo <= rhi
+    })
+}
+
+/// Properties and layer selection are scoped to one graphic clip. Prefer the current clip when
+/// the box hits it; otherwise start from the frontmost hit. Shift retains the current clip.
+fn marquee_clip(hits: &[(&LayerView, [Pos2; 4])], current: ClipId, additive: bool) -> Option<ClipId> {
+    if current != ClipId(0) && (additive || hits.iter().any(|(v, _)| v.clip == current)) {
+        return Some(current);
+    }
+    hits.first().map(|(v, _)| v.clip)
 }
 
 /// Draw the in-flight drag (a ghost box, the moved outline, snap lines) and, when the button
@@ -415,6 +446,18 @@ fn drag_step(
                 } else { (snapped, lines) }
             }
             _ => (delta, Vec::new()),
+        };
+        let marquee = if matches!(d.kind, DragKind::Marquee) {
+            let r = Rect::from_two_pos(d.start, cur).intersect(pic);
+            let hits: Vec<_> = views.iter().filter_map(|v| {
+                let quad = v.quad();
+                marquee_hits(r, &quad).then_some((v, quad))
+            }).collect();
+            let additive = ui.input(|i| i.modifiers.shift);
+            let clip = marquee_clip(&hits, d.clip, additive);
+            Some((r, hits, clip, additive))
+        } else {
+            None
         };
         match d.kind {
             DragKind::Move => {
@@ -464,9 +507,15 @@ fn drag_step(
                 }
             }
             DragKind::Marquee => {
-                let r = Rect::from_two_pos(d.start, cur);
-                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(90, 140, 255, 24));
-                painter.rect_stroke(r, 0.0, Stroke::new(1.0, t.accent), StrokeKind::Middle);
+                if let Some((r, hits, clip, _)) = &marquee {
+                    painter.rect_filled(*r, 0.0, t.accent.gamma_multiply(0.10));
+                    painter.rect_stroke(*r, 0.0, Stroke::new(1.0, t.focus), StrokeKind::Inside);
+                    for (v, quad) in hits.iter().filter(|(v, _)| Some(v.clip) == *clip) {
+                        if Some(v.clip) != sel_clip || !sel_layers.contains(&v.layer) {
+                            painter.add(egui::Shape::closed_line(quad.to_vec(), Stroke::new(1.0, t.focus)));
+                        }
+                    }
+                }
             }
             DragKind::NewTextBox => {
                 painter.rect_stroke(Rect::from_two_pos(d.start, cur), 0.0, Stroke::new(1.0, t.danger), StrokeKind::Middle);
@@ -541,12 +590,17 @@ fn drag_step(
                     }
                 }
                 DragKind::Marquee if moved => {
-                    let r = Rect::from_two_pos(d.start, cur);
-                    let mut layers = if ui.input(|i| i.modifiers.shift) { sel_layers.to_vec() } else { Vec::new() };
-                    layers.extend(views.iter().filter(|v| v.clip == d.clip && r.intersects(Rect::from_points(&v.quad()))).map(|v| v.layer));
-                    layers.sort_unstable();
-                    layers.dedup();
-                    actions.push(("graphics.selectLayer".into(), json!({"clip": d.clip.0, "layers": layers})));
+                    if let Some((_, hits, clip, additive)) = marquee {
+                        if let Some(clip) = clip {
+                            let mut layers = if additive && Some(clip) == sel_clip { sel_layers.to_vec() } else { Vec::new() };
+                            layers.extend(hits.into_iter().filter(|(v, _)| v.clip == clip).map(|(v, _)| v.layer));
+                            layers.sort_unstable();
+                            layers.dedup();
+                            actions.push(("graphics.selectLayer".into(), json!({"clip": clip.0, "layers": layers})));
+                        } else if !additive {
+                            deselect_on_monitor(app, ui);
+                        }
+                    }
                 }
                 DragKind::NewTextBox if moved => {
                     end_edit(app, ui);

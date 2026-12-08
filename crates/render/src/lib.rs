@@ -36,6 +36,7 @@ pub mod track;
 pub mod transitions;
 pub mod vfx;
 
+use rayon::prelude::*;
 use std::sync::Arc;
 
 use filmcraft_frame::{PixelData, VideoFrame, pool};
@@ -157,13 +158,6 @@ impl Canvas {
         if let Some(old) = self.img.take() { pool::recycle_f32(old.px); }
         self.frame = Some((frame, n));
     }
-    /// A copy of the current image.
-    fn snapshot(&self) -> Image {
-        match &self.frame {
-            Some((f, n)) => frame_image(f, *n),
-            None => self.img.clone().unwrap_or_else(|| Image::new(self.w, self.h)),
-        }
-    }
     fn into_image(self) -> Image {
         let (w, h) = (self.w, self.h);
         match self.frame {
@@ -281,15 +275,16 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
             let b = tr.to.and_then(|id| track.item(id)).filter(|i| i.enabled);
             // An adjustment layer has no picture of its own: in a transition it is the frame below
             // with its effects, so a dissolve fades the effects in or out.
-            let layer = |i: &TrackItem, below: &Image| -> Option<(Image, Blend)> {
+            // Ordinary transitions don't read the composite below. In particular, don't
+            // materialize or copy a full frame there before drawing either incoming clip.
+            let mut layer = |i: &TrackItem| -> Option<(Image, Blend)> {
                 if is_adjustment(project, i) {
-                    return opts.effects.then(|| adjustment_layer(project, seq, i, t, opts, &tc, below));
+                    return opts.effects.then(|| adjustment_layer(project, seq, i, t, opts, &tc, canvas.get()));
                 }
                 item_layer(project, seq, i, t, opts, sources, &tc).map(|(img, op, bl)| (with_opacity(img, op), bl))
             };
-            let below = canvas.snapshot();
-            let la = a.and_then(|i| layer(i, &below));
-            let lb = b.and_then(|i| layer(i, &below));
+            let la = a.and_then(&mut layer);
+            let lb = b.and_then(layer);
             // a fade from or to nothing keeps the one layer's blend mode (an adjustment layer in
             // Multiply ends the fade as it carries on); between two layers they mix normally
             let bl = match (&la, &lb) {
@@ -317,15 +312,13 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
             if !opts.effects {
                 continue;
             }
-            let below = canvas.snapshot();
-            let (adj, bl) = adjustment_layer(project, seq, item, t, opts, &tc, &below);
+            let (adj, bl) = adjustment_layer(project, seq, item, t, opts, &tc, canvas.get());
             if bl == Blend::Normal {
                 // The adjusted picture already replaces the original (see `adjustment_layer`).
                 canvas.set(adj);
             } else {
-                let mut out = below;
-                blend::composite(&mut out, &adj, 1.0, bl);
-                canvas.set(out);
+                blend::composite(canvas.get(), &adj, 1.0, bl);
+                pool::recycle_f32(adj.px);
             }
             continue;
         }
@@ -403,6 +396,17 @@ fn adjustment_layer(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick
         }
     }
     let (op, bl) = opacity_blend(item, mt);
+    // An ordinary full-frame adjustment has one opacity across the image. Avoid a
+    // full RGBA weight image and alpha extraction, while preserving mix's exact
+    // floating point evaluation even at full opacity.
+    if !item.has_opacity_masks() && adjustment_covers_output(seq, item, project, mt, opts.scale, w, h) {
+        if bl == Blend::Normal {
+            adj.px.par_iter_mut().zip(&below.px).for_each(|(p, &o)| *p = o + (*p - o) * op);
+        } else {
+            adj.px.par_iter_mut().for_each(|p| *p *= op);
+        }
+        return (adj, bl);
+    }
     // Adjustment layer opacity (and opacity masks, in sequence pixels) weigh adjusted against original.
     let mut weight = Image::filled(w, h, [op; 4]);
     mask::apply_opacity_masks(&mut weight, item, mt, opts.scale);

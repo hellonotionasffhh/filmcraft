@@ -1999,6 +1999,54 @@ fn positions(d: &mut Driver, clip: u64) -> Vec<(f64, f64)> {
     l["layers"].as_array().unwrap().iter().map(|x| (num(&x["position"][0]), num(&x["position"][1]))).collect()
 }
 
+/// Shift-clicking text on the Program monitor retains one Properties inspector whose edits
+/// update both text layers, not the text content or the untouched third layer.
+#[test]
+fn selected_text_layers_share_style_in_the_properties_panel() {
+    use filmcraft_project::{ClipId, ParamValue, graphic::layer_indices};
+    use filmcraft_time::Tick;
+
+    let mut d = Driver::new();
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    d.exec("playhead.set", json!({"seconds": 2}));
+    let clip = d.exec("graphics.newText", json!({"text": "First", "position": [400, 350], "size": 80}))["clip"].as_u64().unwrap();
+    d.exec("graphics.newText", json!({"clip": clip, "text": "Second", "position": [900, 350], "size": 120}));
+    d.exec("graphics.newText", json!({"clip": clip, "text": "Third", "position": [1200, 720], "size": 140}));
+    d.select(clip);
+    let hit = d.rect(&format!("program.layer.{clip}.1"));
+    d.ok("ui.click", json!({"x": hit[0] + hit[2] / 2.0, "y": hit[1] + hit[3] / 2.0, "modifiers": {"shift": true}}));
+    d.frames(4);
+    assert_eq!(d.harness.state().session.state.graphic_layers, [0, 1]);
+
+    // Keep the click itself on the canvas, then enlarge the inspector for the small test viewport.
+    d.ok("ui.set", json!({"focused": "Properties"}));
+    d.ok("ui.menu.invoke", json!({"id": "window.maximizeFrame"}));
+    d.frames(4);
+    let sizes = |d: &Driver, key: &str| -> Vec<ParamValue> {
+        let seq = d.harness.state().session.active_sequence().unwrap();
+        let (_, it) = seq.find_item(ClipId(clip)).unwrap();
+        layer_indices(&it.effects).into_iter().map(|i| it.effects[i].param(key).unwrap().value_at(Tick::ZERO)).collect()
+    };
+    let before = d.harness.state().session.project.clone();
+    let undo = d.harness.state().session.history.undo.len();
+    crate::support::reveal_in_panel(&mut d, "graphics.prop.size");
+    let r = d.rect("graphics.prop.size");
+    d.drag((r[0] + r[2] / 2.0, r[1] + r[3] / 2.0), (60.0, 0.0));
+    let v = sizes(&d, "size");
+    assert_ne!(v[0], ParamValue::Float(80.0), "the size control changed its first layer");
+    assert_eq!(v[0], v[1], "both selected layers receive the shared size");
+    assert_eq!(v[2], ParamValue::Float(140.0));
+    assert_eq!(d.harness.state().session.history.undo.len(), undo + 1, "one undo for the drag across both layers");
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.harness.state().session.project, before);
+
+    crate::support::reveal_in_panel(&mut d, "graphics.prop.shadow");
+    d.ok("ui.click", json!({"id": "graphics.prop.shadow"}));
+    d.frames(3);
+    assert_eq!(sizes(&d, "shadow"), vec![ParamValue::Bool(true), ParamValue::Bool(true), ParamValue::Bool(false)]);
+    assert_eq!(layer_texts(&mut d, clip), ["First", "Second", "Third"]);
+}
+
 /// #2186: Shift-click adds layers of a graphic to the selection, Cmd/Ctrl-click takes them out,
 /// and dragging a selected layer moves every selected layer together, as one undo step.
 #[test]
@@ -2061,4 +2109,32 @@ fn shift_click_selects_several_layers_and_a_drag_moves_them_together() {
     let moved = |i: usize| (after[i].0 - before[i].0, after[i].1 - before[i].1);
     assert!(moved(0).0 < -20.0 && near(moved(0), moved(2)), "{before:?} → {after:?}");
     assert_eq!(after[1], before[1]);
+}
+
+#[test]
+fn blank_canvas_marquee_selects_text_and_shape_before_a_clip_is_selected() {
+    let mut d = Driver::new();
+    let clip = new_text_layer(&mut d, None, "Title", 360.0);
+    d.exec("graphics.newShape", json!({"shape": "ellipse", "clip": clip, "position": [900, 410], "size": [180, 150]}));
+    d.exec("graphics.newShape", json!({"shape": "rectangle", "clip": clip, "position": [1420, 760], "size": [170, 120]}));
+    d.exec("timeline.select", json!({"clips": []}));
+    d.ok("ui.set", json!({"tool": "Selection"}));
+    d.frames(10);
+    assert!(d.harness.state().session.state.selection.is_empty());
+
+    let r0 = d.rect(&format!("program.layer.{clip}.0"));
+    let r1 = d.rect(&format!("program.layer.{clip}.1"));
+    let r2 = d.rect(&format!("program.layer.{clip}.2"));
+    let from = (r0[0].min(r1[0]) - 12.0, r0[1].min(r1[1]) - 20.0);
+    let to = ((r0[0] + r0[2]).max(r1[0] + r1[2]) + 10.0, (r0[1] + r0[3]).max(r1[1] + r1[3]) + 10.0);
+    let undo = d.harness.state().session.history.undo.len();
+    d.drag(from, (to.0 - from.0, to.1 - from.1));
+    assert_eq!(d.harness.state().session.state.selection.iter().map(|c| c.0).collect::<Vec<_>>(), [clip]);
+    assert_eq!(d.harness.state().session.state.graphic_layers, [0, 1]);
+
+    d.hold_shift(true);
+    d.drag((r2[0] - 15.0, r2[1] - 15.0), (r2[2] + 25.0, r2[3] + 25.0));
+    d.hold_shift(false);
+    assert_eq!(d.harness.state().session.state.graphic_layers, [0, 1, 2], "Shift adds rather than replaces");
+    assert_eq!(d.harness.state().session.history.undo.len(), undo, "changing selection does not change the edit history");
 }

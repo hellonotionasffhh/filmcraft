@@ -80,6 +80,8 @@ pub struct JobText {
     pub label: String,
     /// The widest the text has been for this job.
     pub width: f32,
+    pub stage: String,
+    pub determinate: bool,
 }
 
 impl JobText {

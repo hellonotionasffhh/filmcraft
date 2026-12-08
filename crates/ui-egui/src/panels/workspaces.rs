@@ -57,7 +57,7 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
 
 /// Save the current layout as the saved layout of `name`.
 fn save(app: &mut FilmcraftApp, name: &str) -> Result<(), String> {
-    let entry = dock::SavedWorkspace::new(name, &app.ui.dock)?;
+    let entry = dock::SavedWorkspace::new(name, app.normal_workspace_layout())?;
     let mut next = app.workspaces.clone();
     let saved = &mut next.saved;
     match saved.iter_mut().find(|s| s.name == name) {

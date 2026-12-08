@@ -129,6 +129,50 @@ fn remove_fillers_pauses_and_create_captions() {
 }
 
 #[test]
+fn regenerate_captions_from_saved_words_preserves_track_style_and_is_undoable() {
+    let (mut s, item, _) = session();
+    s.transcriber = None;
+    let start = s.active_sequence().unwrap().audio_tracks[0].items[0].source_in;
+    let time = |seconds| (start + Tick::from_seconds_f64(seconds)).0;
+    let words: Vec<_> = [
+        ("Hello", 0.2, 0.5, 0), ("um", 0.6, 0.9, 0), ("world.", 1.0, 1.4, 0),
+        ("Second", 2.6, 3.0, 1), ("speaker", 3.0, 3.5, 1), ("here.", 3.5, 4.0, 1),
+    ]
+        .into_iter()
+        .map(|(text, a, b, speaker)| json!({"text":text,"start":time(a),"end":time(b),"speaker":speaker}))
+        .collect();
+    s.execute("transcript.set", json!({"item": item.0, "transcript": {"language":"en","words":words}})).unwrap();
+    let first = s.execute("transcript.createCaptions", json!({"maxChars": 42})).unwrap();
+    assert_eq!(first["captions"], 2);
+    let tid = filmcraft_project::TrackId(first["track"].as_u64().unwrap());
+    s.execute("captions.setStyle", json!({"track": tid.0, "size": 44, "color": "#ffcc00"})).unwrap();
+    let previous = s.active_sequence().unwrap().caption_track(tid).unwrap().clone();
+    let transcript_before = s.project.transcripts.get(&item).unwrap().clone();
+    let updated = s.execute("transcript.createCaptions", json!({"replaceTrack": tid.0, "maxWords": 1})).unwrap();
+    assert_eq!(updated, json!({"track":tid.0,"captions":6,"replaced":true}));
+    let q = s.active_sequence().unwrap();
+    assert_eq!(q.caption_tracks.len(), 1);
+    let actual = q.caption_track(tid).unwrap();
+    assert_eq!(actual.style, previous.style);
+    assert_eq!(actual.name, previous.name);
+    assert_eq!(actual.format, previous.format);
+    assert_eq!(actual.captions.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Hello", "um", "world.", "Second", "speaker", "here."]);
+    assert_eq!(*s.project.transcripts.get(&item).unwrap(), transcript_before);
+    q.check().unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().caption_track(tid).unwrap().captions, previous.captions);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().caption_track(tid).unwrap().captions.len(), 6);
+
+    s.execute("captions.setTrack", json!({"track": tid.0, "locked": true})).unwrap();
+    let locked = s.active_sequence().unwrap().caption_track(tid).unwrap().clone();
+    for invalid in [json!(tid.0), json!(999_999_u64), json!("C1"), serde_json::Value::Null] {
+        assert!(s.execute("transcript.createCaptions", json!({"replaceTrack": invalid})).is_err());
+        assert_eq!(s.active_sequence().unwrap().caption_track(tid).unwrap().captions, locked.captions);
+    }
+}
+
+#[test]
 fn set_delete_and_models() {
     let (mut s, item, _) = session();
     let t = json!({"language": "en", "words": [

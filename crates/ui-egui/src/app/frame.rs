@@ -65,6 +65,7 @@ impl FilmcraftApp {
             header::show(self, ui, header);
         }
         let status_h = if self.ui.show_status_bar { 20.0 } else { 0.0 };
+        let tasks_id = egui::Id::unique("background-tasks-open");
         let body = egui::Rect::from_min_max(egui::pos2(full.min.x + 1.0, header.max.y + 1.0), egui::pos2(full.max.x - 1.0, full.max.y - status_h - 2.0));
         match self.ui.mode {
             state::Mode::Edit => self.dock_area(ui, body),
@@ -78,11 +79,16 @@ impl FilmcraftApp {
         panels::dialogs::show(self, &ctx);
         panels::file_dialogs::show_overwrite(self, &ctx);
         updates_ui::show(self, ui);
-        if !self.ui.show_status_bar {
+        // Even with hints hidden, a worker needs visible controls. Overlay the strip rather
+        // than reflowing any workspace when a background job starts or finishes.
+        let recent_task = ctx.data(|d| d.get_temp::<(f64, String)>(egui::Id::unique("background-task-result")))
+            .filter(|(at, _)| self.now() - at < 8.0);
+        let task_window_open = ctx.data(|d| d.get_temp::<bool>(tasks_id)).unwrap_or(false);
+        if !self.ui.show_status_bar && self.running_job().is_none() && recent_task.is_none() && !task_window_open {
             return;
         }
         // Status / hint bar
-        let sb = egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - status_h), full.max);
+        let sb = egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - 20.0), full.max);
         ui.painter().rect_filled(sb, 0.0, t.header_bg);
         let now = ui.input(|i| i.time);
         if self.ui.status != self.status_seen.0 {
@@ -118,13 +124,48 @@ impl FilmcraftApp {
         if resp.clicked() {
             self.ui.status.clear();
         }
-        let right = self.job_status(ui, sb, &t).unwrap_or(sb.max.x);
+        // Leave a predictable way to open the task history after a short job has finished.
+        let mut task_window_open = task_window_open;
+        let mut right = sb.max.x;
+        if !self.session.jobs.is_empty() {
+            let running = self.session.jobs.iter().filter(|j| !j.progress.finished.load(std::sync::atomic::Ordering::Relaxed)).count();
+            let label = if running == 0 { tl!("Tasks").into() } else { format!("{} {running}", tl!("Tasks")) };
+            let button_rect = egui::Rect::from_min_max(egui::pos2(right - 65.0, sb.min.y + 1.0), egui::pos2(right - 4.0, sb.max.y - 1.0));
+            let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(button_rect).id_salt("background-tasks-control"));
+            let button = controls.add_sized(button_rect.size(), egui::Button::new(&label));
+            self.auto.add("status.jobs", button.rect, &label);
+            if button.on_hover_text(tl!("Background tasks")).clicked() {
+                task_window_open = !task_window_open;
+            }
+            right = button_rect.min.x - 4.0;
+        }
+        let job_strip = egui::Rect::from_min_max(sb.min, egui::pos2(right, sb.max.y));
+        let right = self.job_status(ui, job_strip, &t).unwrap_or(right);
         // A label, not painted text, so a path or an error can be selected and copied (#2295);
         // too long a message ends in "…" before the job's progress and shows in full on hover.
         let text = egui::Rect::from_min_max(egui::pos2(sb.min.x + 10.0, sb.min.y), egui::pos2((right - 10.0).max(sb.min.x + 10.0), sb.max.y));
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(text).id_salt("status-text").layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let hint = match recent_task {
+            Some((_, task)) if self.ui.status.is_empty() || hint == task => task,
+            Some((_, task)) => format!("{task} · {hint}"),
+            None => hint,
+        };
         let shown = row.add(egui::Label::new(egui::RichText::new(&hint).font(Tokens::ui(11.0)).color(t.text_dim)).selectable(true).truncate());
         self.auto.add("status.text", shown.rect, &hint);
+
+        if task_window_open {
+            egui::Window::new(tl!("Background tasks"))
+                .id(egui::Id::unique("background-tasks-window"))
+                .open(&mut task_window_open)
+                .default_pos(egui::pos2((full.max.x - 440.0).max(full.min.x + 8.0), (full.max.y - 310.0).max(full.min.y + 35.0)))
+                .default_size(egui::vec2(402.0, 220.0))
+                .show(&ctx, |ui| {
+                    ui.set_min_size(egui::vec2(280.0, 160.0));
+                    let rect = ui.available_rect_before_wrap();
+                    panels::events::progress(self, ui, rect);
+                });
+        }
+        ctx.data_mut(|d| d.insert_temp(tasks_id, task_window_open));
     }
 
     /// The running job (export / render previews), if any; plays the rendered range when a preview
@@ -132,6 +173,18 @@ impl FilmcraftApp {
     pub(super) fn poll_jobs(&mut self, ctx: &egui::Context) -> Option<filmcraft_engine::Job> {
         use std::sync::atomic::Ordering;
         let running = self.session.jobs.iter().rev().find(|j| !j.progress.finished.load(Ordering::Relaxed)).cloned();
+        // A task may start and finish between two UI frames. Watch every terminal job,
+        // not just the one that happened to be most recently active in the status bar.
+        let newly_finished = ctx.data_mut(|d| {
+            let seen = d.get_temp_mut_or_default::<std::collections::HashSet<u64>>(egui::Id::unique("background-tasks-finished"));
+            self.session.jobs.iter().filter(|j| j.progress.finished.load(Ordering::Acquire) && seen.insert(j.id)).last().cloned()
+        });
+        if let Some(job) = newly_finished {
+            let notice = panels::events::job_result_summary(&job);
+            let now = self.now();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("background-task-result"), (now, notice)));
+            ctx.request_repaint_after(std::time::Duration::from_secs(8));
+        }
         // Play after rendering previews.
         if let Some((id, from)) = self.watched_render
             && let Some(j) = self.session.jobs.iter().find(|j| j.id == id)
@@ -165,41 +218,68 @@ impl FilmcraftApp {
         use std::sync::atomic::Ordering;
         let job = self.running_job()?;
         let f = job.progress.fraction().clamp(0.0, 1.0);
-        // asked every frame though shown once a second: each call is also a reading of the job's speed
-        let eta = job.progress.eta();
+        let stage = panels::events::job_stage(&job);
+        let determinate = panels::events::job_has_progress(&job, &stage);
+        let cancelling = job.progress.cancel.load(Ordering::Relaxed);
+        // This observation also supplies samples for the existing ETA calculation.
+        let eta = determinate.then(|| job.progress.eta()).flatten();
         let cancel = egui::Rect::from_center_size(egui::pos2(sb.max.x - 14.0, sb.center().y), egui::vec2(14.0, 14.0));
-        let bar = egui::Rect::from_min_size(egui::pos2(cancel.min.x - 128.0, sb.center().y - 3.0), egui::vec2(120.0, 6.0));
+        let bar_width = (sb.width() * 0.18).clamp(24.0, 120.0);
+        let bar = egui::Rect::from_min_size(egui::pos2(cancel.min.x - bar_width - 8.0, sb.center().y - 3.0), egui::vec2(bar_width, 6.0));
         let p = ui.painter();
-        p.rect_filled(bar, 3.0, t.separator);
-        p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * f, bar.height())), 3.0, t.accent);
+        panels::events::paint_job_bar(p, bar, t.separator, t.accent, determinate.then_some(f), ui.input(|i| i.time));
         let (now, font) = (self.now(), Tokens::ui(11.0));
+        // For tasks that already encode the stage (e.g. Exporting with no specific stage),
+        // keep their original compact status. Real stages replace each other immediately.
+        let verb = crate::i18n::t(&job.label);
+        let detail = if stage.is_empty() { String::new() } else { format!(" · {stage}") };
+        let prefix = format!("{verb}…{detail}");
         let shown = match self.job_text.take().filter(|s| s.job == job.id) {
-            Some(s) if (s.at..s.at + panels::JobText::EVERY).contains(&now) => s,
+            Some(s) if s.text.starts_with(&prefix) && s.determinate == determinate
+                && s.stage == stage && (s.at..s.at + panels::JobText::EVERY).contains(&now) => s,
             old => {
-                let verb = if job.label.starts_with("Rendering") { crate::i18n::t(&job.label).to_string() } else { tl!("Exporting").to_string() };
-                let label = format!("{:.0}%{}", f * 100.0, eta.map(panels::left_text).unwrap_or_default());
-                let text = format!("{verb}… {label}");
-                // room from the start for 100 % and the longest time shown (99:59:59), so no estimate
-                // moves the start of the text
-                let room = format!("{verb}… 100%{}", panels::left_text(std::time::Duration::from_secs(100 * 3600 - 1)));
+                let label = if determinate {
+                    format!("{:.0}%{}", f * 100.0, eta.map(panels::left_text).unwrap_or_default())
+                } else if stage.is_empty() { tl!("Starting").into() } else { stage.clone() };
+                let text = if determinate || stage.is_empty() { format!("{prefix} {label}") } else { prefix.clone() };
+                // Reserve space for duration changes; clip long filenames at a hard edge.
+                let room = if determinate {
+                    format!("{prefix} 100%{}", panels::left_text(std::time::Duration::from_secs(100 * 3600 - 1)))
+                } else { prefix };
                 let width = [&text, &room].map(|s| widgets::tabular_text(p, s, &font, t.text_dim).1).into_iter().fold(old.map_or(0.0, |o| o.width), f32::max);
-                panels::JobText { job: job.id, at: now, text, label, width }
+                panels::JobText { job: job.id, at: now, text, label, width, stage: stage.clone(), determinate }
             }
         };
-        let start = bar.min.x - 8.0 - shown.width;
-        widgets::paint_tabular(p, egui::pos2(start, sb.center().y), widgets::tabular_text(p, &shown.text, &font, t.text_dim).0, t.text_dim);
+        let start = (bar.min.x - 8.0 - shown.width).max(sb.min.x + 6.0);
+        let text_bounds = egui::Rect::from_min_max(egui::pos2(start, sb.min.y), egui::pos2(bar.min.x - 5.0, sb.max.y));
+        let (pieces, text_width) = widgets::tabular_text(p, &shown.text, &font, t.text_dim);
+        // Preserve stable tabular digits when it all fits and give long stages a readable ellipsis.
+        if text_width <= text_bounds.width() {
+            widgets::paint_tabular(p, egui::pos2(start, sb.center().y), pieces, t.text_dim);
+        } else {
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(text_bounds).id_salt("status-job-label")
+                .layout(egui::Layout::left_to_right(egui::Align::Center)));
+            row.add(egui::Label::new(egui::RichText::new(&shown.text).font(font).color(t.text_dim)).truncate())
+                .on_hover_text(&shown.text);
+        }
         let left = shown.label.clone();
+        self.auto.add("status.job.label", text_bounds, &shown.text);
         self.job_text = Some(shown);
-        let resp = ui.interact(cancel, egui::Id::unique(("job-cancel", job.id)), egui::Sense::click());
-        let c = if resp.hovered() { t.hot_text } else { t.text_dim };
+        let resp = ui.interact(cancel, egui::Id::unique(("job-cancel", job.id)), if cancelling { egui::Sense::hover() } else { egui::Sense::click() });
+        let c = if resp.hovered() && !cancelling { t.hot_text } else { t.text_dim };
         let k = 3.5;
+        let p = ui.painter();
         p.line_segment([cancel.center() - egui::vec2(k, k), cancel.center() + egui::vec2(k, k)], egui::Stroke::new(1.4, c));
         p.line_segment([cancel.center() + egui::vec2(-k, k), cancel.center() + egui::vec2(k, -k)], egui::Stroke::new(1.4, c));
         self.auto.add("status.job.cancel", cancel, &format!("Cancel {}", job.label));
+        if let Some(elem) = self.auto.elements.last_mut() {
+            elem.enabled = Some(!cancelling);
+        }
         self.auto.add("status.job.progress", bar, &left);
-        if resp.on_hover_text(tl!("Cancel")).clicked() {
+        if resp.on_hover_text(if cancelling { tl!("Cancelling") } else { tl!("Cancel") }).clicked() {
             job.progress.cancel.store(true, Ordering::Relaxed);
             self.watched_render = None;
+            ui.ctx().request_repaint();
         }
         Some(start)
     }

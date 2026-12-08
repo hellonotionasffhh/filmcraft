@@ -446,6 +446,22 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, which: Which)
             crate::panels::clear_drag(ui);
         }
     }
+    // Keep reduced editor preview resolution apparent without putting controls over the
+    // picture. Paint only: no hit region, and it never enters a rendered frame or an export.
+    if which == Which::Program && show_picture && !compare && !cinema && video_area.width() >= 160.0 {
+        let res = mv.effective_res(app.playback.playing);
+        if res != PlaybackRes::Full {
+            let label = format!("{} {}", crate::i18n::t(res.label()), tl!("Preview"));
+            let font = egui::FontId::proportional(11.0);
+            let galley = ui.painter().layout_no_wrap(label.clone(), font, t.text);
+            let size = galley.size() + vec2(12.0, 7.0);
+            let badge = Rect::from_min_size(pos2(video_area.max.x - size.x - 7.0, video_area.min.y + 7.0), size);
+            let painter = ui.painter().with_clip_rect(video_area);
+            painter.rect_filled(badge, 5.0, t.panel_bg);
+            painter.galley(badge.min + vec2(6.0, 3.5), galley, t.text);
+            app.auto.add("program.reducedPreview", badge, &label);
+        }
+    }
     // ---- controls row: timecode | zoom | res | wrench | duration
     let dur_tc = format_time(mark_out.map(|o| o + rate.frame_duration()).unwrap_or(duration) - range_start, rate, drop_frame, time_display, 48000);
     let (bar, zoom_bar) = controls_row(app, ui, rect, which, time, rate, drop_frame, time_display, origin, &dur_tc);
@@ -532,7 +548,8 @@ fn controls_row(
     if separate_source_drag {
         crate::panels::source_drag::controls(app, ui, Rect::from_min_size(pos2(row1.center().x - 52.0, settings_y + 26.0), vec2(104.0, 24.0)));
     }
-    let rresp = crate::widgets::dropdown_text(ui, rr, crate::i18n::t(res.label()), &t, egui::Id::unique((prefix, "res")));
+    let rresp = crate::widgets::dropdown_text(ui, rr, crate::i18n::t(res.label()), &t, egui::Id::unique((prefix, "res")))
+        .on_hover_text(tl!("Playback preview only. Export quality is unchanged."));
     app.auto.add(&format!("{prefix}.resolution"), rr, "Select Playback Resolution");
     egui::Popup::menu(&rresp).show(|ui| {
         for r in PlaybackRes::ALL {

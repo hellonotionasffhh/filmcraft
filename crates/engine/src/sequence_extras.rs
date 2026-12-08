@@ -4,7 +4,7 @@
 //! |---|---|---|
 //! | `sequence.applyDefaultTransitionsToSelection` | Sequence ▸ Apply Default Transitions to Selection (⇧D) | selected clips' edges; selected edit points |
 //! | `sequence.normalizeMixTrack` | Sequence ▸ Normalize Mix Track… | Mix fader so the mix peaks at the target |
-//! | `sequence.transcribe` | Sequence ▸ Transcribe Sequence… | `transcript.generate` on the sequence's audio clips |
+//! | `sequence.transcribe` | Sequence ▸ Transcribe Sequence… | Transcribe the sequence's audio clips, in the background for GUI callers |
 //! | `sequence.simplify` | Sequence ▸ Simplify Sequence… | a simplified copy of the sequence |
 //! | `captions.showActiveOnly` | Sequence ▸ Captions ▸ Show Active Caption Tracks Only | |
 //! | `markers.addFlashCue` | Markers ▸ Add Flash Cue Marker… | `MarkerKind::FlashCue` |
@@ -56,7 +56,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             "Transcribe Sequence…",
             &["Sequence"],
             None,
-            r#"{"track":"mix"|"A1"|id?,"language":"en|auto"?,"diarize":bool?,"maxSpeakers":n?,"model":str?}"#,
+            r#"{"track":"mix"|"A1"|id?,"language":"en|auto"?,"diarize":bool?,"maxSpeakers":n?,"model":str?,"background":bool?}"#,
             can_transcribe_sequence,
             transcribe,
         ),
@@ -270,7 +270,7 @@ fn normalize_mix(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------------------------------------------------------------------------------------------
 
 /// Sequence ▸ Transcribe Sequence…: transcribe the media of the sequence's audio clips (all audio
-/// tracks — "Mix" — or one track) with `transcript.generate`.
+/// tracks — "Mix" — or one track). Scripts may still request the synchronous command contract.
 fn transcribe(s: &mut Session, p: &Value) -> Result<Value> {
     let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
     let track = match p.get("track") {
@@ -295,7 +295,12 @@ fn transcribe(s: &mut Session, p: &Value) -> Result<Value> {
             params[k] = v.clone();
         }
     }
-    s.execute("transcript.generate", params)
+    if bool_p(p, "background").unwrap_or(false) {
+        params["onlyMissing"] = json!(false);
+        s.execute("transcript.generateBackground", params)
+    } else {
+        s.execute("transcript.generate", params)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

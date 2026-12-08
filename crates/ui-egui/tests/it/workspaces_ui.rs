@@ -476,3 +476,58 @@ fn the_header_workspace_menu_saves_resets_and_opens_the_dialogs() {
     assert!(matches!(d.app().ui.workspace_dialog, Some(WorkspaceDialog::Edit { .. })), "Edit Workspaces… opens its dialog");
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[test]
+fn timeline_expand_keeps_the_preview_and_tools_right_and_restores_each_workspace() {
+    use filmcraft_ui_egui::dock::{WORKSPACES, slug};
+    let data = data_dir("timeline-expand-matrix");
+    let mut d = Driver::launch(&data);
+    for name in WORKSPACES {
+        d.menu(&format!("window.workspace.{}", slug(name)), json!({}));
+        d.ok("ui.panel.show", json!({"panel": "Timeline"}));
+        d.frames(4);
+        let original = d.app().ui.dock.clone();
+
+        d.click("panel.expand.Timeline");
+        let timeline = d.element("panel.Timeline").expect("timeline remains visible");
+        let program = d.element("panel.Program").expect("preview remains visible");
+        let project = d.element("panel.Project").expect("utility tabs keep Project visible");
+        assert!(timeline[0] + timeline[2] <= program[0] + 1.0, "{name}: preview is right of the timeline");
+        assert!(timeline[0] + timeline[2] <= project[0] + 1.0, "{name}: utility panel is right of the timeline");
+        assert!((timeline[1] - program[1]).abs() <= 1.0, "{name}: timeline starts beside the preview");
+        assert!((timeline[1] + timeline[3] - project[1] - project[3]).abs() <= 1.0, "{name}: timeline reaches the bottom");
+        assert!(project[1] >= program[1] + program[3] - 1.0, "{name}: utility panel is below the preview");
+        assert!(d.shows(PanelKind::Effects) && d.shows(PanelKind::MediaBrowser));
+
+        d.click("panel.expand.Timeline");
+        assert_eq!(d.app().ui.dock, original, "{name}: collapse restores the original tree and selected tabs");
+    }
+}
+
+#[test]
+fn timeline_expansion_is_not_saved_or_carried_across_workspace_switch_and_reset() {
+    let data = data_dir("timeline-expand-temporary");
+    let mut d = Driver::launch(&data);
+    d.menu("window.workspace.editing", json!({}));
+    d.ok("ui.panel.show", json!({"panel": "Timeline"}));
+    d.frames(4);
+
+    let original = d.app().ui.dock.clone();
+    d.click("panel.expand.Timeline");
+    d.menu("window.workspace.saveChanges", json!({}));
+    assert_eq!(filmcraft_ui_egui::dock::saved_docking(&d.app().workspaces, "Editing"), original);
+    d.menu("window.workspace.color", json!({}));
+    d.frames(4);
+    assert!(d.app().ui.keys.timeline_focus_restore.is_none());
+    d.ok("ui.panel.show", json!({"panel": "Timeline"}));
+    d.frames(4);
+    let color = d.app().ui.dock.clone();
+
+    d.click("panel.expand.Timeline");
+    d.click("panel.expand.Timeline");
+    assert_eq!(d.app().ui.dock, color, "collapse restores Color, not Editing");
+    d.click("panel.expand.Timeline");
+    d.menu("window.workspace.reset", json!({}));
+    d.frames(4);
+    assert!(d.app().ui.keys.timeline_focus_restore.is_none());
+}

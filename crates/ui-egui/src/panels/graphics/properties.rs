@@ -1,4 +1,5 @@
 use super::*;
+use filmcraft_engine::graphics::is_text_layer_style;
 use filmcraft_project::graphic_design::{CharStyle, char_style_at, range_styles};
 
 // ---------------------------------------------------------------------------------------------
@@ -42,6 +43,8 @@ struct Ctx<'a> {
     autos: Vec<(String, Rect, String)>,
     /// Characters selected with the Type tool in this layer: character properties apply to them.
     range: Option<(usize, usize)>,
+    /// Same-graphic text layers sharing the style controls; empty for single-layer edits.
+    style_layers: &'a [(usize, &'a EffectInstance)],
 }
 
 /// Character properties a Type-tool selection can carry, with their `graphics.setCharStyle` names.
@@ -71,6 +74,24 @@ fn char_style_key(id: &str) -> Option<&'static str> {
 }
 
 impl Ctx<'_> {
+    fn batch_style(&self, id: &str) -> bool {
+        self.style_layers.len() > 1 && is_text_layer_style(id)
+    }
+
+    fn mixed(&self, id: &str) -> bool {
+        if !self.batch_style(id) {
+            return false;
+        }
+        let primary = pv(self.e, id, self.mt);
+        self.style_layers.iter().any(|(_, e)| pv(e, id, self.mt) != primary)
+    }
+
+    fn mixed_hint(&self, ui: &mut egui::Ui, id: &str) {
+        if self.mixed(id) {
+            ui.label(egui::RichText::new("≠").small().color(self.t.text_dim)).on_hover_text(tl!("Mixed values"));
+        }
+    }
+
     /// What a control shows for `id`: with a Type-tool selection, a character property reads the
     /// selected characters' own style (what [`Ctx::set`] writes there), so the Fill colour and the
     /// other character controls follow an edit made with text selected (#1996); otherwise, and for
@@ -117,7 +138,7 @@ impl Ctx<'_> {
     fn flag(&self, id: &str) -> bool {
         let chars = self.selected();
         if chars.is_empty() {
-            return self.value(id).as_bool().unwrap_or(false);
+            return !self.mixed(id) && self.value(id).as_bool().unwrap_or(false);
         }
         let layer = pv(self.e, id, self.mt).as_bool().unwrap_or(false);
         chars.iter().all(|c| {
@@ -140,7 +161,7 @@ impl Ctx<'_> {
         };
         let chars = self.selected();
         if chars.is_empty() {
-            return choice(self.value("caps"));
+            return if self.mixed("caps") { 0 } else { choice(self.value("caps")) };
         }
         let layer = choice(pv(self.e, "caps", self.mt));
         let mut caps = chars.iter().map(|c| c.caps.unwrap_or(layer));
@@ -152,7 +173,13 @@ impl Ctx<'_> {
             self.actions.push(("graphics.setCharStyle".into(), json!({"clip": self.clip.0, "layer": self.layer, "start": a, "end": b, "style": {k: v}})));
             return;
         }
-        self.actions.push(("graphics.set".into(), json!({"clip": self.clip.0, "layer": self.layer, "props": {id: v}})));
+        let p = if self.batch_style(id) {
+            let layers: Vec<_> = self.style_layers.iter().map(|(l, _)| *l).collect();
+            json!({"clip": self.clip.0, "layers": layers, "props": {id: v}})
+        } else {
+            json!({"clip": self.clip.0, "layer": self.layer, "props": {id: v}})
+        };
+        self.actions.push(("graphics.set".into(), p));
     }
     fn auto(&mut self, id: &str, r: Rect, label: &str) {
         self.autos.push((format!("graphics.prop.{id}"), r, label.to_string()));
@@ -173,7 +200,7 @@ impl Ctx<'_> {
     /// Type-tool selection edits the selected characters, which have no keyframes: no stopwatch.
     fn stopwatch(&mut self, ui: &egui::Ui, row: Rect, id: &str) {
         let animatable = self.e.def().and_then(|d| d.param(id)).is_some_and(|d| d.animatable);
-        if !animatable || (self.range.is_some() && char_style_key(id).is_some()) {
+        if !animatable || self.batch_style(id) || (self.range.is_some() && char_style_key(id).is_some()) {
             return;
         }
         let animated = self.e.params.get(id).is_some_and(|p| p.is_animated());
@@ -206,6 +233,7 @@ impl Ctx<'_> {
             HotNumberOptions::new(speed, range, dec, unit, &self.t),
         );
         self.auto(id, resp.rect, label);
+        self.mixed_hint(&mut vui, id);
         self.stopwatch(ui, r, id);
         if let Some(nv) = nv {
             self.set(id, json!(nv));
@@ -224,6 +252,7 @@ impl Ctx<'_> {
             HotNumberOptions::new(speed, range, decimals, unit, &self.t),
         );
         self.auto(id, resp.rect, id);
+        self.mixed_hint(vui, id);
         if let Some(nv) = nv {
             self.set(id, json!(nv));
         }
@@ -255,13 +284,15 @@ impl Ctx<'_> {
         }
     }
     fn check(&mut self, vui: &mut egui::Ui, id: &str, label: &str) -> bool {
-        let mut b = self.value(id).as_bool().unwrap_or(false);
+        let mixed = self.mixed(id);
+        let mut b = !mixed && self.value(id).as_bool().unwrap_or(false);
         let r = vui.checkbox(&mut b, label);
         self.auto(id, r.rect, label);
+        self.mixed_hint(vui, id);
         if r.changed() {
             self.set(id, json!(b));
         }
-        b
+        b || (mixed && !r.changed())
     }
     fn color(&mut self, vui: &mut egui::Ui, id: &str) {
         let c = self.value(id).as_color().unwrap_or([1.0; 4]);
@@ -270,6 +301,7 @@ impl Ctx<'_> {
         let alpha = if id.starts_with("gradient_") { egui::color_picker::Alpha::OnlyBlend } else { egui::color_picker::Alpha::Opaque };
         let r = egui::color_picker::color_edit_button_srgba(vui, &mut c32, alpha);
         self.auto(id, r.rect, id);
+        self.mixed_hint(vui, id);
         if r.changed() {
             self.set(id, json!(color_hex(c32.to_srgba_unmultiplied(), alpha != egui::color_picker::Alpha::Opaque)));
         }
@@ -282,9 +314,10 @@ impl Ctx<'_> {
             ParamValue::Choice(c) => c as usize,
             _ => 0,
         };
-        let mut sel = cur;
+        let mixed = self.mixed(id);
+        let mut sel = if mixed { usize::MAX } else { cur };
         let r = crate::legacy_dropdown::Dropdown::from_id_salt(("gfxc", self.clip.0, self.layer, id))
-            .selected_text(opts.get(cur).map_or("", |o| crate::i18n::t(o)))
+            .selected_text(if mixed { tl!("Mixed") } else { opts.get(cur).map_or("", |o| crate::i18n::t(o)) })
             .width(width)
             .show_ui(vui, |ui| {
                 for (i, o) in opts.iter().enumerate() {
@@ -293,7 +326,7 @@ impl Ctx<'_> {
             });
         let response = crate::widgets::accessible_name(r.response, label);
         self.auto(id, response.rect, id);
-        if sel != cur {
+        if sel != usize::MAX && (mixed || sel != cur) {
             self.set(id, json!(sel));
         }
     }
@@ -484,7 +517,7 @@ fn layers_section(
         for (li, &ei) in idx.iter().enumerate().rev() {
             let e = &it.effects[ei];
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-            let on = sel == Some(li);
+            let on = app.session.state.graphic_layers.contains(&li);
             if on {
                 ui.painter().rect_filled(r, 2.0, Color32::from_rgb(0x2e, 0x3d, 0x55));
             } else if resp.hovered() {
@@ -502,7 +535,14 @@ fn layers_section(
             if eresp.clicked() {
                 actions.push(("graphics.set".into(), json!({"clip": clip.0, "layer": li, "props": {"enabled": !e.enabled}})));
             } else if resp.clicked() {
-                actions.push(("graphics.selectLayer".into(), json!({"clip": clip.0, "layers": [li]})));
+                let (toggle, remove) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+                let mut layers = if toggle || remove { app.session.state.graphic_layers.clone() } else { Vec::new() };
+                if (toggle || remove) && on {
+                    layers.retain(|&l| l != li);
+                } else if !remove {
+                    layers.push(li);
+                }
+                actions.push(("graphics.selectLayer".into(), json!({"clip": clip.0, "layers": layers})));
             }
         }
     }
@@ -518,10 +558,14 @@ fn text_section_header(
     l: usize,
     e: &EffectInstance,
     mt: Tick,
+    layer_style_only: bool,
     autos: &mut Vec<(String, Rect, String)>,
 ) -> bool {
     let t = app.tokens;
     let (open, head) = section_header(ui, app, "Text", &t);
+    if layer_style_only {
+        return open;
+    }
     // Text Properties: the layer type (point / paragraph) and text styling
     let wr = Rect::from_center_size(pos2(head.max.x - 16.0, head.center().y), vec2(22.0, 22.0));
     let wresp = ui.interact(wr, egui::Id::unique(("gfx-text-props", clip.0, l)), Sense::click());
@@ -577,7 +621,15 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mt = it.effect_time_at(ph.clamp(it.start, it.end() - Tick(1)));
     let idx = layer_indices(&it.effects);
     let sel = app.session.state.graphic_layers.first().copied().filter(|l| *l < idx.len());
-    let group = sel.map_or_else(Vec::new, |l| property_targets(app, clip, &it, l));
+    let mut style_layers = Vec::new();
+    if app.session.state.graphic_layers.len() > 1 && !app.ui.gfx_edit.as_ref().is_some_and(|ed| ed.clip == clip.0) {
+        style_layers.extend(app.session.state.graphic_layers.iter().filter_map(|&l| idx.get(l).map(|&i| (l, &it.effects[i]))));
+        if style_layers.len() < 2 || style_layers.iter().any(|(_, e)| e.effect != graphic::TEXT_LAYER) {
+            style_layers.clear();
+        }
+    }
+    let batch = !style_layers.is_empty();
+    let group = if batch { Vec::new() } else { sel.map_or_else(Vec::new, |l| property_targets(app, clip, &it, l)) };
     let mut actions: Vec<(String, Value)> = Vec::new();
     let mut autos: Vec<(String, Rect, String)> = Vec::new();
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 6.0))).id_salt("gfx-props"));
@@ -612,8 +664,8 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let ch = |b: usize| text.get(..b.min(text.len())).map_or(0, |s| s.chars().count());
             Some((ch(ed.caret.min(ed.anchor)), ch(ed.caret.max(ed.anchor))))
         });
-        let mut cx = Ctx { clip, layer: l, eidx: idx[l], e, mt, t, actions: Vec::new(), autos: Vec::new(), range };
-        if section(ui, app, "Responsive Design - Position", &t) {
+        let mut cx = Ctx { clip, layer: l, eidx: idx[l], e, mt, t, actions: Vec::new(), autos: Vec::new(), range, style_layers: &style_layers };
+        if !batch && section(ui, app, "Responsive Design - Position", &t) {
             crate::panels::graphics_templates::responsive_position(app, ui, clip, &it, l, &mut cx.autos, &mut cx.actions);
         }
         // ---- align and transform
@@ -663,31 +715,37 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             {
                 cx.actions.push(("graphics.removeAutoStack".into(), json!({"clip": clip.0})));
             }
-            cx.point(ui, tl!("Position"), "position");
-            cx.point(ui, tl!("Anchor point"), "anchor");
-            cx.number(ui, tl!("Scale"), NumberField { id: "scale", speed: 0.5, range: (0.0, 100_000.0), decimals: 0, unit: " %" });
-            cx.number(ui, tl!("Rotation"), NumberField { id: "rotation", speed: 0.5, range: (-36_000.0, 36_000.0), decimals: 1, unit: " °" });
-            cx.number(ui, tl!("Opacity"), NumberField { id: "opacity", speed: 0.5, range: (0.0, 100.0), decimals: 0, unit: " %" });
+            if !batch {
+                cx.point(ui, tl!("Position"), "position");
+                cx.point(ui, tl!("Anchor point"), "anchor");
+                cx.number(ui, tl!("Scale"), NumberField { id: "scale", speed: 0.5, range: (0.0, 100_000.0), decimals: 0, unit: " %" });
+                cx.number(ui, tl!("Rotation"), NumberField { id: "rotation", speed: 0.5, range: (-36_000.0, 36_000.0), decimals: 1, unit: " °" });
+                cx.number(ui, tl!("Opacity"), NumberField { id: "opacity", speed: 0.5, range: (0.0, 100.0), decimals: 0, unit: " %" });
+            }
         }
         // ---- text
-        let text_open = e.effect == graphic::TEXT_LAYER && text_section_header(ui, app, clip, l, e, mt, &mut cx.autos);
+        let text_open = e.effect == graphic::TEXT_LAYER && text_section_header(ui, app, clip, l, e, mt, batch, &mut cx.autos);
         if text_open {
-            // source text (multi-line), committed as it is typed
-            let mut s = match pv(e, "text", mt) {
-                ParamValue::Text(s) => s,
-                _ => String::new(),
-            };
-            let before = s.clone();
-            ui.horizontal(|ui| {
-                ui.add_space(14.0);
-                let r = crate::widgets::accessible_name(
-                    ui.add(egui::TextEdit::multiline(&mut s).desired_rows(2).desired_width(ui.available_width() - 8.0).font(Tokens::ui(12.0))),
-                    "Source Text",
-                );
-                cx.autos.push(("graphics.sourceText".into(), r.rect, "Source Text".into()));
-            });
-            if s != before {
-                cx.actions.push(("graphics.setText".into(), json!({"clip": clip.0, "layer": l, "text": s, "merge": true})));
+            if batch {
+                ui.label(egui::RichText::new(tlf!("{n} text layers selected", n = style_layers.len())).color(t.text_dim));
+            } else {
+                // source text (multi-line), committed as it is typed
+                let mut s = match pv(e, "text", mt) {
+                    ParamValue::Text(s) => s,
+                    _ => String::new(),
+                };
+                let before = s.clone();
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    let r = crate::widgets::accessible_name(
+                        ui.add(egui::TextEdit::multiline(&mut s).desired_rows(2).desired_width(ui.available_width() - 8.0).font(Tokens::ui(12.0))),
+                        "Source Text",
+                    );
+                    cx.autos.push(("graphics.sourceText".into(), r.rect, "Source Text".into()));
+                });
+                if s != before {
+                    cx.actions.push(("graphics.setText".into(), json!({"clip": clip.0, "layer": l, "text": s, "merge": true})));
+                }
             }
             let family = match cx.value("font") {
                 ParamValue::Text(f) => f,
@@ -699,36 +757,42 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             };
             let fams = filmcraft_text::picker_families();
             let (_, mut vui) = cx.row(ui, tl!("Font"));
-            let r = crate::legacy_dropdown::Dropdown::from_id_salt(("gfx-font", clip.0, l)).selected_text(&family).width(170.0).height(400.0).show_ui(
-                &mut vui,
-                |ui| {
+            let mixed_font = cx.mixed("font");
+            let r = crate::legacy_dropdown::Dropdown::from_id_salt(("gfx-font", clip.0, l))
+                .selected_text(if mixed_font { tl!("Mixed") } else { &family })
+                .width(170.0)
+                .height(400.0)
+                .show_ui(&mut vui, |ui| {
                     for (f, _) in &fams {
-                        if ui.selectable_label(*f == family, f).clicked() {
+                        if ui.selectable_label(!mixed_font && *f == family, f).clicked() {
                             cx.set("font", json!(f));
                         }
                     }
-                },
-            );
+                });
             let response = crate::widgets::accessible_name(r.response, "Font");
             cx.auto("font", response.rect, "Font");
             let styles: Vec<String> = fams.iter().find(|(f, _)| f.eq_ignore_ascii_case(&family)).map(|(_, s)| s.clone()).unwrap_or_default();
             let (_, mut vui) = cx.row(ui, tl!("Font Style"));
-            let r = crate::legacy_dropdown::Dropdown::from_id_salt(("gfx-style", clip.0, l)).selected_text(&style).width(170.0).show_ui(&mut vui, |ui| {
-                for st in styles.iter().map(String::as_str).chain(["Bold", "Italic", "Bold Italic"]).filter({
-                    let mut seen = Vec::new();
-                    move |x: &&str| {
-                        if seen.contains(x) {
-                            false
-                        } else {
-                            seen.push(*x);
-                            true
+            let mixed_style = mixed_font || cx.mixed("font_style");
+            let r = crate::legacy_dropdown::Dropdown::from_id_salt(("gfx-style", clip.0, l))
+                .selected_text(if mixed_style { tl!("Mixed") } else { &style })
+                .width(170.0)
+                .show_ui(&mut vui, |ui| {
+                    for st in styles.iter().map(String::as_str).chain(["Bold", "Italic", "Bold Italic"]).filter({
+                        let mut seen = Vec::new();
+                        move |x: &&str| {
+                            if seen.contains(x) {
+                                false
+                            } else {
+                                seen.push(*x);
+                                true
+                            }
+                        }
+                    }) {
+                        if ui.selectable_label(!mixed_style && st == style, st).clicked() {
+                            cx.set("font_style", json!(st));
                         }
                     }
-                }) {
-                    if ui.selectable_label(st == style, st).clicked() {
-                        cx.set("font_style", json!(st));
-                    }
-                }
             });
             let response = crate::widgets::accessible_name(r.response, "Font Style");
             cx.auto("font_style", response.rect, "Font Style");
@@ -741,7 +805,7 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             for (i, (how, tip)) in
                 [("pl", tl!("Left Align Text")), ("pc", tl!("Center Align Text")), ("pr", tl!("Right Align Text")), ("pj", tl!("Justify"))].iter().enumerate()
             {
-                let r = glyph_button(&mut vui, how, tip, align == i as u32, &t);
+                let r = glyph_button(&mut vui, how, tip, !cx.mixed("align") && align == i as u32, &t);
                 cx.auto(&format!("align.{i}"), r.rect, tip);
                 if r.clicked() {
                     cx.set("align", json!(i));
@@ -750,16 +814,12 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             cx.number(ui, tl!("Tracking"), NumberField { id: "tracking", speed: 1.0, range: (-1000.0, 10_000.0), decimals: 0, unit: "" });
             cx.number(ui, tl!("Leading"), NumberField { id: "leading", speed: 0.5, range: (-5000.0, 5000.0), decimals: 0, unit: "" });
             cx.number(ui, tl!("Baseline Shift"), NumberField { id: "baseline_shift", speed: 0.5, range: (-5000.0, 5000.0), decimals: 0, unit: "" });
-            let vertical = pv(e, "vertical", mt).as_bool().unwrap_or(false);
             let (_, mut vui) = cx.row(ui, tl!("Orientation"));
-            let mut value = vertical;
-            let response = vui.checkbox(&mut value, tl!("Vertical Text"));
-            cx.auto("vertical", response.rect, "Vertical Text");
-            if response.changed() {
-                cx.set("vertical", json!(value));
+            cx.check(&mut vui, "vertical", tl!("Vertical Text"));
+            if !batch {
+                cx.number(ui, tl!("Text Box Width"), NumberField { id: "box_width", speed: 2.0, range: (0.0, 100_000.0), decimals: 0, unit: "" });
+                cx.number(ui, tl!("Text Box Height"), NumberField { id: "box_height", speed: 2.0, range: (0.0, 100_000.0), decimals: 0, unit: "" });
             }
-            cx.number(ui, tl!("Text Box Width"), NumberField { id: "box_width", speed: 2.0, range: (0.0, 100_000.0), decimals: 0, unit: "" });
-            cx.number(ui, tl!("Text Box Height"), NumberField { id: "box_height", speed: 2.0, range: (0.0, 100_000.0), decimals: 0, unit: "" });
             let (_, mut vui) = cx.row(ui, tl!("Style"));
             let caps = cx.caps();
             for (id, label, tip, on, font) in [
@@ -805,7 +865,7 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 ParamValue::Choice(c) => c,
                 _ => 0,
             };
-            if fill_on && fill_kind == 1 {
+            if fill_on && (fill_kind == 1 || cx.mixed("fill_kind")) {
                 let (_, mut vui) = cx.row(ui, tl!("Gradient"));
                 cx.color(&mut vui, "gradient_start");
                 cx.color(&mut vui, "gradient_end");
@@ -976,6 +1036,7 @@ mod tests {
             actions: Vec::new(),
             autos: Vec::new(),
             range,
+            style_layers: &[],
         };
         // "Drive" selected: its own colour, size and bold
         let sel = cx(Some((6, 11)));
@@ -1010,6 +1071,7 @@ mod tests {
             actions: Vec::new(),
             autos: Vec::new(),
             range: Some((0, 2)),
+            style_layers: &[],
         };
         for (id, key, value) in [
             ("stroke_color", "strokeColor", json!("#ff0000")),
@@ -1051,6 +1113,7 @@ mod tests {
                 actions: Vec::new(),
                 autos: Vec::new(),
                 range,
+                style_layers: &[],
             };
             for (id, colour) in [("stroke_color", [1.0, 0.0, 0.0, 1.0]), ("stroke2_color", [0.0, 1.0, 0.0, 1.0])] {
                 let expected = if range == Some((0, 2)) { Some(colour) } else { pv(&e, id, Tick(0)).as_color() };

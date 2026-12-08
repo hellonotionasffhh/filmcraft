@@ -307,3 +307,18 @@ fn only_the_primary_button_scrubs_the_monitor() {
         assert_ne!(playhead(&h), start, "{prefix}: the primary button still scrubs");
     }
 }
+
+
+#[test]
+fn reduced_program_preview_is_visible_and_disappears_at_full_quality() {
+    use filmcraft_ui_egui::{panels::monitor_view, state::PlaybackRes};
+    let mut h = harness(640.0, ThemeKind::Dark, Which::Program);
+    assert!(!h.state().auto.elements.iter().any(|el| el.id == "program.reducedPreview"));
+    monitor_view::view_mut(h.state_mut(), Which::Program).paused_res = PlaybackRes::Quarter;
+    h.run_steps(3);
+    let badge = element(&h, "program.reducedPreview");
+    assert!(badge.is_positive() && badge.right() <= 640.0);
+    monitor_view::view_mut(h.state_mut(), Which::Program).paused_res = PlaybackRes::Full;
+    h.run_steps(3);
+    assert!(!h.state().auto.elements.iter().any(|el| el.id == "program.reducedPreview"));
+}

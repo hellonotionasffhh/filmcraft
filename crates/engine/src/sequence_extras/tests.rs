@@ -217,6 +217,33 @@ fn transcribe_sequence_runs_transcript_generate_on_its_audio() {
     assert!(s.execute("sequence.transcribe", json!({"track": "A9"})).is_err());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn transcribe_sequence_menu_background_uses_the_requested_track_and_lists_a_job() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let mut s = demo();
+    let mut t = Transcript { language: "en".into(), ..Default::default() };
+    t.words.push(Word::new("Hello", Tick::from_seconds_f64(0.1), Tick::from_seconds_f64(0.4)));
+    s.transcriber = Some(Arc::new(FixedTranscriber { transcript: t, id: "fixed".into() }));
+    let expected: std::collections::BTreeSet<_> = s.active_sequence().unwrap().audio_tracks[0].items.iter().map(|i| i.item).collect();
+    let music = s.project.items.values().find(|i| i.name == "Ambient_Score.wav").unwrap().id;
+    s.execute("project.select", json!({"items": [music.0]})).unwrap();
+    let id = s.execute("sequence.transcribe", json!({"track":"A1","background":true,"language":"auto"})).unwrap()["job"]
+        .as_u64().expect("GUI submission returns a job immediately");
+    assert!(s.project.transcripts.is_empty(), "GUI submission must not apply a synchronous transcript");
+    let job = s.jobs.iter().find(|j| j.id == id).unwrap().clone();
+    assert!(job.label.starts_with("Transcribing"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !job.progress.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    s.poll_persistence();
+    assert!(job.result.lock().unwrap().as_ref().is_some_and(Result::is_ok));
+    assert!(expected.iter().all(|id| s.project.transcripts.contains_key(id)));
+    assert!(!s.project.transcripts.contains_key(&music));
+}
+
 #[test]
 fn simplify_sequence_makes_a_clean_copy() {
     let mut s = demo();

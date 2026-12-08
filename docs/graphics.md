@@ -44,6 +44,12 @@ properties prefixed `stroke2`; snake_case names are also accepted. Colours are h
 `[r,g,b,a]`. Overrides persist in projects and follow text edits; `clear:true` removes them with
 the other character styles. Without a character selection, the controls edit layer values.
 
+With several text layers of one graphic Shift-selected on the Program monitor or in its
+Layers list, the Properties panel shows shared text and appearance controls. Set font, size, fill,
+stroke, shadow or other text styling on all selected layers together. A mixed marker indicates
+different starting values. Each change is one undo step. This edits the layer styles: it does not
+replace the words, reposition the layers manually, or remove per-character style overrides.
+
 With several graphic clips selected, the Properties panel shows the first one, and a layer
 property changed there (Font, Font Size, Fill and the rest) is set on the same layer of every
 selected graphic clip whose layer at that place is the same kind (text or shape), as one undo
@@ -79,7 +85,9 @@ A text layer is one of two types, as in Premiere Pro (behaviour observed in Prem
   to the selection or takes it out again, Cmd/Ctrl-click takes it out, and a plain click selects
   only it. Dragging any selected layer moves all of them together, snapping by their combined
   outline, as one undo step (`graphics.moveLayers`); Shift-dragging an unselected layer adds it
-  first. Drawing a marquee to select layers is not supported yet. A selected layer that is
+  first. With Selection, drag from empty space in Program Monitor to draw a marquee over
+  visible layers; add to the current graphic's selection with Shift. The marquee selects
+  within one graphic clip at a time. A selected layer that is
   hidden (eye off) stays selected but is not dragged: only shown layers move.
 - **Switching type.** Properties ▸ Text ▸ wrench ▸ **Text Properties** ▸ Text Layer Type
   (`graphics.setTextType`). To point text: the wrapped lines become real lines (also those the

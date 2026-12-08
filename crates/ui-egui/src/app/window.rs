@@ -13,7 +13,7 @@ impl FilmcraftApp {
         if !self.workspace_restored {
             return;
         }
-        let Ok(last) = dock::SavedWorkspace::new(&self.ui.workspace, &self.ui.dock) else { return };
+        let Ok(last) = dock::SavedWorkspace::new(&self.ui.workspace, self.normal_workspace_layout()) else { return };
         if self.workspaces.last.as_ref() == Some(&last) && self.workspaces.current == self.ui.workspace {
             return;
         }
@@ -56,6 +56,11 @@ impl FilmcraftApp {
         }
     }
 
+    /// Timeline expansion is a temporary view, not a change to the workspace.
+    pub(crate) fn normal_workspace_layout(&self) -> &dock::Layout {
+        self.ui.keys.timeline_focus_restore.as_ref().unwrap_or(&self.ui.dock)
+    }
+
     pub fn set_workspace(&mut self, name: &str) {
         if self.ui.workspace != name {
             self.ui.script.leave_practice();
@@ -64,6 +69,7 @@ impl FilmcraftApp {
         self.ui.dock = dock::saved_docking(&self.workspaces, name);
         self.dock_focus = None;
         self.ui.keys.maximized = None;
+        self.ui.keys.timeline_focus_restore = None;
         if self.workspaces.current != name {
             let mut next = self.workspaces.clone();
             next.current = name.to_string();

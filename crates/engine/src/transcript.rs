@@ -326,10 +326,13 @@ fn generate_background(s: &mut Session, p: &Value) -> Result<Value> {
         if !filmcraft_speech::models::installed(d,m) { return Err(speech_err(SpeechError::NotInstalled(model))); }
     }
     let opts = Options {
-        language: str_p(p,"language").filter(|l| *l!="auto").map(str::to_string)
-            .or_else(|| if s.prefs.media_analysis.language_auto_detect { None } else { Some(s.prefs.media_analysis.default_language.clone()) }),
-        diarize: bool_p(p,"diarize").unwrap_or(false),
-        max_speakers: Options::default().max_speakers,
+        language: match str_p(p, "language") {
+            Some(l) => Some(l).filter(|l| !l.is_empty() && *l != "auto").map(str::to_string),
+            None if s.prefs.media_analysis.language_auto_detect => None,
+            None => Some(s.prefs.media_analysis.default_language.clone()),
+        },
+        diarize: bool_p(p, "diarize").unwrap_or(false),
+        max_speakers: u64_p(p, "maxSpeakers").map(|n| n.clamp(1, 32) as usize).unwrap_or(Options::default().max_speakers),
     };
     let threads = u64_p(p,"threads").unwrap_or(2).clamp(1,8) as usize;
     let work: Vec<_> = items.into_iter().filter_map(|item| {
@@ -402,12 +405,25 @@ pub fn poll(s: &mut Session) {
     use std::sync::atomic::Ordering;
     let mut i = 0;
     while i<s.speech_jobs.len() {
-        let job = s.jobs.iter().find(|j| j.id==s.speech_jobs[i].job);
-        if job.is_some_and(|j| !j.progress.finished.load(Ordering::Acquire)) { i+=1; continue; }
-        let cancelled=job.is_none_or(|j|j.progress.cancel.load(Ordering::Relaxed));
+        let job = s.jobs.iter().find(|j| j.id==s.speech_jobs[i].job).cloned();
+        if job.as_ref().is_some_and(|j| !j.progress.finished.load(Ordering::Acquire)) { i+=1; continue; }
+        let cancelled=job.as_ref().is_none_or(|j|j.progress.cancel.load(Ordering::Relaxed));
         let pending=s.speech_jobs.remove(i);
-        let Some(mut done)=speech_lock(&pending.output).take().filter(|_|!cancelled) else {continue};
-        if pending.epoch!=s.document_epoch { s.toast("Transcription discarded: project changed"); continue; }
+        let Some(mut done)=speech_lock(&pending.output).take() else {continue};
+        let record_unapplied = |reason: String| {
+            if let Some(job) = &job {
+                let elapsed = speech_lock(&job.result).as_ref().and_then(|r| r.as_ref().ok()).map_or(0.0, |r| r.seconds);
+                finish_speech_job(job, Err(reason), elapsed);
+            }
+        };
+        if cancelled {
+            record_unapplied("Transcription cancelled; nothing changed".into());
+            continue;
+        }
+        if pending.epoch!=s.document_epoch {
+            let reason = "Transcription discarded: project changed";
+            record_unapplied(reason.into()); s.toast(reason); continue;
+        }
         let unchanged=s.revision==pending.revision;
         let total=done.len();
         done.retain(|(id,_)| {
@@ -420,11 +436,16 @@ pub fn poll(s: &mut Session) {
             };
             same_item && same_transcript
         });
-        if done.is_empty() { s.toast("Transcription discarded: source media changed"); continue; }
+        if done.is_empty() {
+            let reason = "Transcription discarded: source media changed";
+            record_unapplied(reason.into()); s.toast(reason); continue;
+        }
         let all=done.len()==total;
         if let Err(e)=s.edit("Transcribe",move |pr,_| {
             for (id,t) in done {pr.transcripts.insert(id,Arc::new(t));} Ok(())
-        }) {s.error_toast("transcript.generateBackground",e.to_string());continue}
+        }) {
+            record_unapplied(e.to_string()); s.error_toast("transcript.generateBackground",e.to_string()); continue;
+        }
         if let Some(mut p)=pending.smart_edit {
             if unchanged && all {
                 p["transcribe"]=json!(false);
@@ -804,10 +825,28 @@ fn create_captions(s: &mut Session, p: &Value) -> Result<Value> {
         break_pause: d.break_pause,
     };
     let blocks = tx::caption_blocks_limited(&words,&rules,s.sequence_rate(),u64_p(p,"maxWords").unwrap_or(u64::MAX).min(usize::MAX as u64) as usize);
+    let target = p
+        .get("replaceTrack")
+        .map(|id| id.as_u64().map(TrackId).ok_or_else(|| bad("transcript.createCaptions", "replaceTrack must be a caption track id")))
+        .transpose()?;
+    let n = blocks.len();
+    if n == 0 {
+        return Err(bad("transcript.createCaptions", "the active sequence has no usable transcribed words"));
+    }
     let format = str_p(p, "format").and_then(CaptionFormat::from_name).unwrap_or_default();
     let name = str_p(p, "name").unwrap_or("Transcript").to_string();
-    let n = blocks.len();
-    let tid = s.edit_sequence("Create Captions", |q, ctx, st| {
+    let label = if target.is_some() { "Regenerate Captions" } else { "Create Captions" };
+    let tid = s.edit_sequence(label, |q, ctx, st| {
+        if let Some(tid) = target {
+            let track = q.caption_track_mut(tid).ok_or_else(|| bad("transcript.createCaptions", "no such caption track in this sequence"))?;
+            if track.locked {
+                return Err(bad("transcript.createCaptions", "unlock the target caption track before regenerating"));
+            }
+            // Keep the target track and style intact; only regenerate timed cues from the transcript.
+            track.captions = tx::blocks_to_captions(&blocks, ctx);
+            st.caption_selection.clear();
+            return Ok(tid);
+        }
         let tid = TrackId(ctx.alloc());
         let mut t = CaptionTrack::new(tid, name, format);
         t.captions = tx::blocks_to_captions(&blocks, ctx);
@@ -815,7 +854,7 @@ fn create_captions(s: &mut Session, p: &Value) -> Result<Value> {
         st.caption_selection.clear();
         Ok(tid)
     })?;
-    Ok(json!({"track": tid.0, "captions": n}))
+    Ok(json!({"track": tid.0, "captions": n, "replaced": target.is_some()}))
 }
 
 /// A deliberately conservative rough-cut pipeline. Every successful action is grouped
@@ -946,7 +985,7 @@ pub fn commands() -> Vec<CommandSpec> {
         spec("transcript.delete", "Delete Transcript", &["Sequence", "Transcript"], r#"{"items":[id]?}"#, has_transcripts, delete, true),
         spec("transcript.inspect", "Inspect Transcript", &[], r#"{"paragraphGapSeconds":f?}"#, always, inspect, false),
         spec("transcript.search", "Search Transcript", &[], r#"{"query":str}"#, always, search, false),
-        spec("transcript.generateBackground", "Transcribe in Background", &[], r#"{"sequence":bool?,"onlyMissing":bool?,"model":str?,"threads":n?,"language":str?,"diarize":bool?,"lowMemory":bool?,"smartEdit":object?}"#, can_transcribe, generate_background, false),
+        spec("transcript.generateBackground", "Transcribe in Background", &[], r#"{"items":[id]?,"item":id?,"sequence":bool?,"onlyMissing":bool?,"model":str?,"threads":n?,"language":str?,"diarize":bool?,"maxSpeakers":n?,"lowMemory":bool?,"smartEdit":object?}"#, can_transcribe, generate_background, false),
         spec("transcript.downloadBackground", "Download Speech Model in Background", &[], r#"{"model":str?}"#, can_download, download_background, false),
         spec("transcript.models", "List Speech Models", &[], "{}", always, models, false),
         spec("transcript.downloadModel", "Download Speech Model", &[], r#"{"model":"whisper-base"?}"#, can_download, download_model, true),
@@ -976,7 +1015,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "transcript.createCaptions",
             "Create Captions from Transcript…",
             &["Sequence", "Transcript"],
-            r#"{"maxChars":n?,"lines":1|2?,"minSeconds":f?,"maxSeconds":f?,"gapFrames":n?,"format":str?,"name":str?}"#,
+            r#"{"maxChars":n?,"maxWords":n?,"lines":1|2?,"minSeconds":f?,"maxSeconds":f?,"gapFrames":n?,"format":str?,"name":str?,"replaceTrack":id?}"#,
             has_transcript,
             create_captions,
             true,

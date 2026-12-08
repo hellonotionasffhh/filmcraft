@@ -247,6 +247,45 @@ fn param_entry<'a>(e: &'a mut EffectInstance, id: &str) -> Option<&'a mut Param>
     e.params.get_mut(id)
 }
 
+/// Properties an inspector edit can apply to the selected text layers of one graphic.
+pub fn is_text_layer_style(id: &str) -> bool {
+    let id = param_id(id);
+    if matches!(id, "box_width" | "box_height") {
+        return false;
+    }
+    filmcraft_project::find_effect(graphic::TEXT_LAYER)
+        .and_then(|def| def.param(id))
+        .is_some_and(|param| matches!(param.group, Some("Text" | "Appearance")))
+}
+
+fn text_style_targets(s: &Session, p: &Value) -> Result<Vec<(ClipId, usize)>> {
+    const CMD: &str = "graphics.set";
+    if p.get("clips").is_some() || p.get("layer").is_some() {
+        return Err(bad(CMD, "use `layers` with one clip, without `layer` or `clips`"));
+    }
+    let clip = target_clip(s, p).ok_or_else(|| bad(CMD, "no graphic clip"))?;
+    let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let (track, it) = seq.find_item(clip).ok_or_else(|| bad(CMD, "no such clip"))?;
+    if seq.track(track).is_some_and(|track| track.locked) {
+        return Err(bad(CMD, "the graphic is on a locked track"));
+    }
+    let indices = layer_indices(&it.effects);
+    let layers = p["layers"].as_array().filter(|layers| !layers.is_empty()).ok_or_else(|| bad(CMD, "need a non-empty array of text layer indices"))?;
+    let mut targets = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let ei = layer
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| indices.get(i).copied())
+            .filter(|&i| it.effects[i].effect == graphic::TEXT_LAYER)
+            .ok_or_else(|| bad(CMD, "each target must be a text layer in this graphic"))?;
+        if !targets.contains(&(clip, ei)) {
+            targets.push((clip, ei));
+        }
+    }
+    Ok(targets)
+}
+
 /// Set properties `props` on layer `e` (keyframe-aware at media time `mt`). Changing the text
 /// keeps per-character styles on their characters.
 ///
@@ -1362,11 +1401,17 @@ pub fn commands() -> Vec<CommandSpec> {
             "Set Graphic Properties",
             &[],
             None,
-            r##"{"clip":id?,"clips":[id]? (instead of `clip`: the same props on that layer of each listed graphic clip, as one undo step),"layer":n|name?,"props":{"font":"Inter","font_style":"Bold","size":120,"align":"center","tracking":50,"leading":0,"fill_color":"#ffcc00","stroke":true,"stroke_width":6,"background":true,"shadow":true,"position":[x,y],"scale":100,"rotation":0,"opacity":100,…},"time":ticks? (timeline time, default the playhead: a property that is already animated gets or changes a keyframe there, any other changes its fixed value),"keyframe":bool? (true: every property in `props` gets a keyframe at `time` and becomes animated; the result lists each one's keyframe count),"merge":bool?,"begin":bool?}"##,
+            r##"{"clip":id?,"clips":[id]? (instead of `clip`: the same props on that layer of each listed graphic clip, as one undo step),"layer":n|name?,"layers":[n]? (instead of `layer` or `clips`: style all listed text layers of one graphic in one undo step),"props":{"font":"Inter","font_style":"Bold","size":120,"align":"center","tracking":50,"leading":0,"fill_color":"#ffcc00","stroke":true,"stroke_width":6,"background":true,"shadow":true,"position":[x,y],"scale":100,"rotation":0,"opacity":100,…},"time":ticks? (timeline time, default the playhead: a property that is already animated gets or changes a keyframe there, any other changes its fixed value),"keyframe":bool? (true: every property in `props` gets a keyframe at `time` and becomes animated; the result lists each one's keyframe count),"merge":bool?,"begin":bool?}"##,
             has_graphic,
             |s, p| {
-                // `clips`: several selected text clips take a property change together (#4625)
-                let clips = if p.get("clips").is_some() {
+                let props = p.get("props").and_then(Value::as_object).ok_or_else(|| bad("graphics.set", "need `props`"))?.clone();
+                let targets = if p.get("layers").is_some() {
+                    if props.is_empty() || props.keys().any(|id| !is_text_layer_style(id)) {
+                        return Err(bad("graphics.set", "multiple text layers can only change style properties together"));
+                    }
+                    text_style_targets(s, p)?
+                } else if p.get("clips").is_some() {
+                    // `clips`: the same layer of several selected graphics (#4625)
                     let mut clips = crate::commands::target_clips_p(s, p, "graphics.set")?.unwrap_or_default();
                     let mut seen = std::collections::HashSet::new();
                     clips.retain(|c| seen.insert(*c));
@@ -1374,12 +1419,11 @@ pub fn commands() -> Vec<CommandSpec> {
                     if let Some(c) = clips.iter().find(|c| !is_graphic(s, seq, **c)) {
                         return Err(bad("graphics.set", format!("clip {} is not a graphic clip", c.0)));
                     }
-                    clips
+                    clips.iter().map(|&c| layer_effect_index(s, c, p).map(|(_, ei)| (c, ei))).collect::<Result<Vec<_>>>()?
                 } else {
-                    vec![target_clip(s, p).ok_or_else(|| bad("graphics.set", "no graphic clip"))?]
+                    let clip = target_clip(s, p).ok_or_else(|| bad("graphics.set", "no graphic clip"))?;
+                    vec![(clip, layer_effect_index(s, clip, p)?.1)]
                 };
-                let targets = clips.iter().map(|&c| layer_effect_index(s, c, p).map(|(_, ei)| (c, ei))).collect::<Result<Vec<_>>>()?;
-                let props = p.get("props").and_then(Value::as_object).ok_or_else(|| bad("graphics.set", "need `props`"))?.clone();
                 let tl = time_p(s, p, "").unwrap_or_else(|| s.playhead());
                 // `merge`: a drag of a property is one undo step; `begin` starts a new one (#201)
                 let key = targets.iter().map(|(c, ei)| format!("{}:{ei}", c.0)).collect::<Vec<_>>().join(",");

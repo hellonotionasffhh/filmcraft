@@ -880,7 +880,32 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     }
     let save_path = params.get("path").and_then(Value::as_str).map(str::to_string);
     let unlink_from = (menu && id == "clip.link" && params.get("clips").is_none() && params.get("clip").is_none()).then(|| selected_links(app));
-    let r = app.session.execute(id, params).map_err(|e| e.to_string());
+    // The old Transcript submenu can reach the synchronous commands too, independently of
+    // the Text panel and the Sequence dialog. Keep scripting calls synchronous, but never
+    // freeze the native editor on a GUI transcription or speech-model download.
+    let command = if menu {
+        match id {
+            "transcript.generate" => {
+                if params.is_null() { params = json!({}); }
+                params.as_object_mut().ok_or("command parameters must be an object")?
+                    .insert("onlyMissing".into(), json!(false));
+                "transcript.generateBackground"
+            }
+            "transcript.downloadModel" => "transcript.downloadBackground",
+            "transcript.smartEdit" if params.get("transcribe").and_then(Value::as_bool).unwrap_or(true) => {
+                if params.is_null() { params = json!({}); }
+                let model = params.get("model").cloned();
+                params = json!({"sequence":true,"onlyMissing":true,"smartEdit":params});
+                if let Some(model) = model { params["model"] = model; }
+                "transcript.generateBackground"
+            }
+            _ => id,
+        }
+    } else { id };
+    let r = app.session.execute(command, params).map_err(|e| e.to_string());
+    if r.as_ref().is_ok_and(|v| v["job"].is_u64()) {
+        ctx.request_repaint();
+    }
     if let (Some(before), Ok(v)) = (unlink_from, &r)
         && v["linked"] == json!(false)
     {

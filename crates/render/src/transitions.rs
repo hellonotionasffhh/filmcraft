@@ -320,23 +320,63 @@ pub(crate) fn zoom_blur(img: &Image, x: f32, y: f32, cx: f32, cy: f32, k: f32, n
     let (dx, dy) = ((x - cx) * k * 0.5, (y - cy) * k * 0.5);
     line_blur(img, x - dx, y - dy, dx, dy, n)
 }
-/// Spin blur about (cx, cy) over `ang` radians (centred on the pixel).
-pub(crate) fn spin_blur(img: &Image, x: f32, y: f32, cx: f32, cy: f32, ang: f32, n: usize) -> [f32; 4] {
+/// Sine and cosine of each spin-blur tap across `ang` radians.
+pub(crate) fn spin_angles(ang: f32, n: usize) -> Vec<(f32, f32)> {
     if n <= 1 || ang.abs() < 1e-4 {
+        return Vec::new();
+    }
+    (0..n).map(|i| ((i as f32 / (n - 1) as f32 - 0.5) * ang).sin_cos()).collect()
+}
+
+/// Spin blur using one set of tap angles per frame, not trigonometry per pixel.
+pub(crate) fn spin_blur(img: &Image, x: f32, y: f32, cx: f32, cy: f32, angles: &[(f32, f32)]) -> [f32; 4] {
+    if angles.is_empty() {
         return img.sample_bilinear_clamped(x, y);
     }
     let (rx, ry) = (x - cx, y - cy);
     let mut acc = [0.0; 4];
-    for i in 0..n {
-        let a = (i as f32 / (n - 1) as f32 - 0.5) * ang;
-        let (s, c) = a.sin_cos();
+    for &(s, c) in angles {
         let p = img.sample_bilinear_clamped(cx + rx * c - ry * s, cy + rx * s + ry * c);
         for k in 0..4 {
             acc[k] += p[k];
         }
     }
-    scale4(acc, 1.0 / n as f32)
+    scale4(acc, 1.0 / angles.len() as f32)
 }
+
+#[test]
+fn cached_spin_angles_match_direct_sampling_exactly() {
+    let mut img = Image::new(37, 23);
+    for (i, v) in img.px.iter_mut().enumerate() {
+        *v = ((i * 1619) % 719) as f32 / 719.0;
+    }
+    for (ang, n) in [(0.0, 1), (0.0, 7), (0.000_02, 7), (0.7, 21), (-0.42, 40)] {
+        let angles = spin_angles(ang, n);
+        let (cx, cy) = (12.1, 9.7);
+        for x in [0.1, 11.365, 14.36, 37.4] {
+            for y in [-0.7, 8.34, 15.5, 23.4] {
+                let expected = if n <= 1 || ang.abs() < 1e-4 {
+                    img.sample_bilinear_clamped(x, y)
+                } else {
+                    let (rx, ry) = (x - cx, y - cy);
+                    let mut acc = [0.0; 4];
+                    for i in 0..n {
+                        let a = (i as f32 / (n - 1) as f32 - 0.5) * ang;
+                        let (s, c) = a.sin_cos();
+                        let p = img.sample_bilinear_clamped(cx + rx * c - ry * s, cy + rx * s + ry * c);
+                        for k in 0..4 {
+                            acc[k] += p[k];
+                        }
+                    }
+                    scale4(acc, 1.0 / n as f32)
+                };
+                let actual = spin_blur(&img, x, y, cx, cy, &angles);
+                assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            }
+        }
+    }
+}
+
 /// The sample offsets of a disc (bokeh-like) blur of radius `r` with `n` golden-angle samples
 /// (empty: no blur), for [`disc_blur_with`]. They depend
 /// only on `r` and `n`, so a frame works them out once instead of for every pixel (#1871: the

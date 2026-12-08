@@ -456,6 +456,7 @@ impl FilmcraftApp {
             bodies: Vec::new(),
             menu_windows: Vec::new(),
             pressed: None,
+            timeline_expand_pressed: false,
             blocked,
         };
         let mut area = DockArea::new("Panels", Bind::given(workspace), &specs, &mut panels, config);
@@ -466,7 +467,7 @@ impl FilmcraftApp {
             area = area.focus(panel);
         }
         let output = area.show(&mut child);
-        let FilmPanels { seq_actions, mut menu, seq_menu_viewport, bodies, pressed, .. } = panels;
+        let FilmPanels { seq_actions, mut menu, seq_menu_viewport, bodies, pressed, timeline_expand_pressed, .. } = panels;
         self.dock_specs = specs;
         ctx.data_mut(|data| data.insert_temp(bodies_id(), bodies));
         self.dock_windows = output.windows;
@@ -482,7 +483,7 @@ impl FilmcraftApp {
         let focus_moved = output.focused.filter(|panel| last_focused != Some(*panel));
         if let Some(panel) = pressed.or(output.picked).or(focus_moved) {
             self.ui.focused = panel;
-            if panel == PanelKind::Timeline {
+            if panel == PanelKind::Timeline && !timeline_expand_pressed {
                 self.raise_program_for_timeline();
             }
         }
@@ -659,6 +660,7 @@ struct FilmPanels<'a> {
     menu_windows: Vec<egui::ViewportId>,
     /// The panel whose body a pointer press landed in this pass.
     pressed: Option<PanelKind>,
+    timeline_expand_pressed: bool,
     /// A modal dialog is open: the panels in native windows take no input.
     blocked: bool,
 }
@@ -742,14 +744,15 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
             return;
         }
         self.block_native(ui);
-        // A press on the header's own widgets (a sequence tab, the ≡ button) is no press on the
-        // group's surface in next, so the group does not take the focus: the app focuses the
-        // group's shown panel itself, as a press anywhere in the group did in production.
-        if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(header) {
-            self.pressed = Some(active);
-        }
         let menu = Rect::from_min_max(egui::pos2((header.max.x - MENU_W).max(header.min.x), header.min.y), header.max);
         let expand = Rect::from_min_max(egui::pos2(menu.min.x - extra, header.min.y), egui::pos2(menu.min.x, header.max.y));
+        // Header widgets don't automatically focus their group. Focus it ourselves, but skip
+        // fronting Program when pressing Timeline's expand button: it would change the original
+        // workspace's active tab before the click saves that layout on release.
+        if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(header) {
+            self.pressed = Some(active);
+            self.timeline_expand_pressed |= active == PanelKind::Timeline && ui.rect_contains_pointer(expand);
+        }
         let er = ui.interact(expand, egui::Id::unique(("panel-expand", active.id())), Sense::click());
         let restored = self.app.ui.keys.maximized.is_some() || self.app.ui.keys.timeline_focus_restore.is_some();
         let c = expand.center();

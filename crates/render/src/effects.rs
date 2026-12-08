@@ -162,6 +162,26 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
                 }
             });
         }
+        "radial_blur_clip" => {
+            let ang = f(e, "angle", cx).clamp(0.0, 180.0).to_radians();
+            if ang.is_finite() && ang >= 1e-4 {
+                let center = point(e, "center", cx, img);
+                let bounded_center = |v: f64, size: usize| {
+                    let size = size as f32;
+                    if v.is_finite() { (v as f32).clamp(-4.0 * size, 5.0 * size) } else { size * 0.5 }
+                };
+                let (x, y) = (bounded_center(center.x, img.w), bounded_center(center.y, img.h));
+                // Keep a bounded CPU workload on large clips; the same render path runs for
+                // previews and export, with the active image size setting the sample count.
+                let samples = ((ang * img.w.max(img.h) as f32 / 24.0).ceil() as usize).clamp(2, 24);
+                let angles = crate::transitions::spin_angles(ang, samples);
+                let filtered = crate::transitions::paint(img.w, img.h, |px, py| {
+                    crate::transitions::spin_blur(img, px, py, x, y, &angles)
+                });
+                let original = std::mem::replace(img, filtered);
+                filmcraft_frame::pool::recycle_f32(original.px);
+            }
+        }
         "mosaic" => {
             let bx = f(e, "horizontal", cx).max(1.0) as usize;
             let by = f(e, "vertical", cx).max(1.0) as usize;
@@ -1058,6 +1078,39 @@ mod tests {
             apply(&mut img, &e, &cx());
             assert!(img.px.iter().all(|v| v.is_finite()), "{}", def.id);
         }
+    }
+
+    #[test]
+    fn radial_blur_is_a_clip_effect_with_a_real_animated_angle_and_center() {
+        let def = find_effect("radial_blur_clip").unwrap();
+        assert_eq!(def.kind, filmcraft_project::EffectKind::Video);
+        assert_eq!(find_effect("radial_blur").unwrap().kind, filmcraft_project::EffectKind::VideoTransition);
+        assert!(def.param("angle").unwrap().animatable);
+        assert!(def.param("center").unwrap().animatable);
+        let mut effect = def.instance();
+        let mut original = Image::new(48, 32);
+        let p = (10 * original.w + 18) * 4;
+        original.px[p..p + 4].copy_from_slice(&[0.5, 0.25, 0.75, 1.0]);
+
+        effect.params.get_mut("angle").unwrap().value = ParamValue::Float(0.0);
+        let mut identity = original.clone();
+        apply(&mut identity, &effect, &cx());
+        assert_eq!(identity.px, original.px);
+
+        effect.params.get_mut("angle").unwrap().value = ParamValue::Float(60.0);
+        let mut default_center = original.clone();
+        apply(&mut default_center, &effect, &cx());
+        assert_ne!(default_center.px, original.px);
+        assert!(default_center.px.iter().all(|v| v.is_finite()));
+        assert!(default_center.px.chunks_exact(4).filter(|p| p[3] > 0.0).count() > 1);
+
+        effect.params.get_mut("center").unwrap().value = ParamValue::Vec2(Vec2::new(40.0, 5.0));
+        let mut other_center = original;
+        apply(&mut other_center, &effect, &cx());
+        assert_ne!(other_center.px, default_center.px);
+        effect.params.get_mut("center").unwrap().value = ParamValue::Vec2(Vec2::new(f64::MAX, f64::NEG_INFINITY));
+        apply(&mut other_center, &effect, &cx());
+        assert!(other_center.px.iter().all(|v| v.is_finite()));
     }
 
     #[test]

@@ -114,3 +114,39 @@ fn transcribe_is_disabled_without_speech_to_text() {
     d.frames(3);
     assert_eq!(d.harness.state().session.history.undo.len(), undo, "nothing ran");
 }
+
+
+/// Drive the actual Text panel rather than invoking the regenerate command from this test.
+#[test]
+fn caption_review_regenerates_the_chosen_track_from_saved_words() {
+    let mut d = Driver::demo();
+    let clip = d.harness.state().session.active_sequence().unwrap().audio_tracks[0].items[0].clone();
+    let time = |seconds| (clip.source_in + filmcraft_time::Tick::from_seconds_f64(seconds)).0;
+    let words: Vec<_> = ["Hello", "from", "saved", "words."]
+        .into_iter().enumerate().map(|(i, text)| {
+            let start = 0.2 + i as f64 * 0.3;
+            json!({"text": text, "start": time(start), "end": time(start + 0.2)})
+        }).collect();
+    d.exec("transcript.set", json!({"item": clip.item.0, "transcript": {"language": "en", "words": words}}));
+    let track = d.exec("captions.newTrack", json!({"name": "Styled captions"}))["track"].as_u64().unwrap();
+    d.exec("captions.add", json!({"track": track, "text": "before"}));
+    d.exec("captions.setStyle", json!({"track": track, "size": 42, "color": "#22aaff"}));
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    d.frames(3);
+    d.click("text.tab.Transcript");
+    d.click("text.transcript.captionSettings");
+    d.click("text.captionReview.destination");
+    d.click(&format!("text.captionReview.replaceTrack.{track}"));
+    d.click("text.captionReview.apply");
+    let read = |d: &Driver| {
+        d.harness.state().session.active_sequence().unwrap().caption_track(filmcraft_project::TrackId(track)).unwrap().clone()
+    };
+    let regenerated = read(&d);
+    assert_eq!(regenerated.captions.len(), 1);
+    assert_eq!(regenerated.captions[0].text, "Hello from saved words.");
+    assert_eq!(regenerated.style.size, 42.0);
+    assert_eq!(regenerated.style.color, [34, 170, 255, 255]);
+    assert_eq!(regenerated.name, "Styled captions");
+    d.exec("edit.undo", json!({}));
+    assert_eq!(read(&d).captions[0].text, "before");
+}

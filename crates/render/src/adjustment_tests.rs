@@ -644,3 +644,49 @@ fn an_adjustment_layer_that_does_nothing_is_not_a_step() {
         assert!(d < 1e-4, "{what}: plan vs CPU renderer max diff {d}");
     }
 }
+
+#[test]
+fn constant_adjustment_opacity_is_bit_exact_to_an_explicit_weight_image() {
+    let mut s = scene(1);
+    let id = adjustment(&mut s.p, s.seq, 0);
+    fx(&mut s, id, "invert");
+    let below = Image::filled(320, 180, [0.113_354_3, 0.151_255_8, 0.703_958_3, 0.789_537_8]);
+    let mt = R.tick_of(4);
+    let opts = RenderOptions::default();
+    for opacity in [0.0, 39.0, 100.0] {
+        set(&mut s, id, "opacity", "opacity", ParamValue::Float(opacity));
+        for mode in ["Normal", "Multiply"] {
+            let choice = filmcraft_project::effect::BLEND_MODES.iter().position(|b| *b == mode).unwrap() as u32;
+            set(&mut s, id, "opacity", "blend", ParamValue::Choice(choice));
+            let seq = s.p.sequence(s.seq).unwrap();
+            let item = seq.find_item(id).unwrap().1;
+            let (actual, blend) = adjustment_layer(&s.p, seq, item, mt, opts, "", &below);
+            let (op, _) = opacity_blend(item, item.effect_time_at(mt));
+
+            // The old path always built the weight image and extracted this coverage plane,
+            // even though neither opacity masks nor adjustment Motion vary the opacity here.
+            let mut expected = below.clone();
+            let cx = effects::FxCtx {
+                t: item.effect_time_at(mt),
+                px_scale: 1.0,
+                mask_scale: 1.0,
+                seconds: mt.seconds(),
+                timecode: "",
+                clip_name: &item.name,
+                project: Some(&s.p),
+                env: None,
+                frame_rate: R.as_f64(),
+                working: seq.settings.color.working,
+            };
+            mask::apply_effect(&mut expected, item.effect("invert").unwrap(), &cx);
+            let weight = Image::filled(below.w, below.h, [op; 4]);
+            let cov: Vec<_> = weight.px.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            if blend == Blend::Normal {
+                mask::mix(&mut expected, &below, &cov);
+            } else {
+                mask::scale_by(&mut expected, &cov);
+            }
+            assert!(actual.px.iter().zip(expected.px).all(|(a, b)| a.to_bits() == b.to_bits()), "opacity {opacity}, {mode}");
+        }
+    }
+}

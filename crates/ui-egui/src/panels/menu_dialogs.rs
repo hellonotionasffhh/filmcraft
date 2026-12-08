@@ -1066,8 +1066,10 @@ fn run(app: &mut FilmcraftApp, d: &ClipDialogDraft) -> Result<Option<String>, St
             if cmd == "markers.addFlashCue" && q["name"].as_str().is_some_and(str::is_empty) {
                 q.as_object_mut().map(|m| m.remove("name"));
             }
-            if cmd == "sequence.transcribe" && q["language"] == "auto" {
-                q.as_object_mut().map(|m| m.remove("language"));
+            if cmd == "sequence.transcribe" {
+                // Keep the existing dialog's track/language/speaker choices, but put its work
+                // on the same cancellable queue as the Text panel button.
+                q["background"] = json!(true);
             }
             s.execute(cmd, q).map_err(|e| e.to_string())?;
             Ok(None)

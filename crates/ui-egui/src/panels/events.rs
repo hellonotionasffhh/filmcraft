@@ -144,10 +144,62 @@ pub fn events(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
+/// Workers own their actual stage; the UI only adds an acknowledgement before that stage
+/// is available and during cooperative cancellation.
+pub(crate) fn job_stage(job: &filmcraft_engine::Job) -> String {
+    use std::sync::atomic::Ordering;
+    if job.progress.cancel.load(Ordering::Relaxed) && !job.progress.finished.load(Ordering::Acquire) {
+        return tl!("Cancelling").into();
+    }
+    job.progress.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A transcription's duration is already known during model load and audio decoding, but the
+/// reported fraction only describes recognition. Don't imply those other stages are 0% done.
+pub(crate) fn job_has_progress(job: &filmcraft_engine::Job, stage: &str) -> bool {
+    use std::sync::atomic::Ordering;
+    if job.progress.total.load(Ordering::Relaxed) == 0 || job.progress.cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    if job.label.starts_with("Transcribing") &&
+        (stage.is_empty() || stage == "Loading speech model" || stage.starts_with("Reading audio:")) {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn job_result_summary(job: &filmcraft_engine::Job) -> String {
+    use std::sync::atomic::Ordering;
+    let label = crate::i18n::t(&job.label);
+    let result = job.result.lock().unwrap_or_else(|e| e.into_inner());
+    match result.as_ref() {
+        None => format!("{label}: {}", tl!("Working")),
+        Some(Ok(_)) => format!("{label}: {}", tl!("Complete")),
+        Some(Err(_)) if job.progress.cancel.load(Ordering::Relaxed) => format!("{label}: {}", tl!("Cancelled")),
+        Some(Err(e)) => format!("{label}: {}", tlf!("Failed: {e}", e)),
+    }
+}
+
+pub(crate) fn paint_job_bar(p: &egui::Painter, bar: Rect, bg: Color32, fg: Color32, fraction: Option<f32>, now: f64) {
+    if !bar.is_positive() { return; }
+    p.rect_filled(bar, 3.0, bg);
+    let (start, width) = match fraction {
+        Some(f) => (0.0, f.clamp(0.0, 1.0)),
+        None => {
+            // A moving segment indicates activity, never a fabricated completion value.
+            let phase = (now / 1.6).rem_euclid(2.0) as f32;
+            (phase.min(2.0 - phase) * 0.73, 0.27)
+        }
+    };
+    if width > 0.0 {
+        p.rect_filled(Rect::from_min_size(bar.min + vec2(start * bar.width(), 0.0), vec2(width * bar.width(), bar.height())), 3.0, fg);
+    }
+}
+
 pub fn progress(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let show_finished = app.ui.panels.progress.show_finished;
-    let jobs: Vec<serde_json::Value> = app.session.jobs.iter().rev().map(|j| j.to_json()).collect();
+    let jobs: Vec<_> = app.session.jobs.iter().rev().cloned().collect();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 6.0))));
     let ui = &mut child;
     let mut elems: Vec<(String, Rect, String)> = Vec::new();
@@ -156,50 +208,60 @@ pub fn progress(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let r = ui.checkbox(&mut finished, tl!("Show finished jobs"));
     elems.push(("progress.showFinished".into(), r.rect, "Show finished jobs".into()));
     ui.add_space(4.0);
-    let active = jobs.iter().filter(|j| j["finished"] != json!(true)).count();
+    use std::sync::atomic::Ordering;
+    let active = jobs.iter().filter(|j| !j.progress.finished.load(Ordering::Acquire)).count();
     let (now, texts) = (app.now(), &mut app.steady_texts);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let mut shown = 0;
         for j in &jobs {
-            let done = j["finished"] == json!(true);
+            let done = j.progress.finished.load(Ordering::Acquire);
             if done && !show_finished {
                 continue;
             }
             shown += 1;
-            let id = j["id"].as_u64().unwrap_or(0);
-            let label = crate::i18n::t(j["label"].as_str().unwrap_or("Job"));
-            let frac = j["progress"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+            let id = j.id;
+            let label = crate::i18n::t(&j.label);
+            let frac = j.progress.fraction().clamp(0.0, 1.0);
+            let stage = job_stage(j);
+            let determinate = job_has_progress(j, &stage);
+            let cancelling = j.progress.cancel.load(Ordering::Relaxed);
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
             ui.painter().rect_filled(r.shrink(1.0), 3.0, t.row_alt);
             ui.painter().text(r.min + vec2(8.0, 6.0), Align2::LEFT_TOP, label, Tokens::semibold(12.0), t.text);
-            let err = j["result"]["error"].as_str();
-            let status = match (done, err) {
-                (true, Some(e)) if e.to_ascii_lowercase().contains("cancel") => tl!("Cancelled").to_string(),
+            let err = if done {
+                match j.result.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    Some(Err(e)) => Some(e.clone()),
+                    _ => None,
+                }
+            } else { None };
+            let status = match (done, err.as_deref()) {
+                (true, Some(_)) if cancelling => tl!("Cancelled").to_string(),
                 (true, Some(e)) => tlf!("Failed: {e}", e),
                 (true, None) => tl!("Done").to_string(),
+                (false, _) if cancelling => stage.clone(),
+                (false, _) if !determinate => if stage.is_empty() { tl!("Starting").into() } else { stage.clone() },
                 (false, _) => texts.get(&format!("job.{id}"), now, || {
-                    let s = j["status"].as_str().unwrap_or("");
-                    let n = format!("{} / {}", j["done"].as_u64().unwrap_or(0), j["total"].as_u64().unwrap_or(0));
-                    let left = super::eta_suffix(j);
-                    if s.is_empty() { format!("{:.0} %  ({n}){left}", frac * 100.0) } else { format!("{:.0} %  {s}{left}", frac * 100.0) }
+                    let n = format!("{} / {}", j.progress.done.load(Ordering::Relaxed), j.progress.total.load(Ordering::Relaxed));
+                    let left = j.progress.eta().map(super::left_text).unwrap_or_default();
+                    if stage.is_empty() { format!("{:.0} %  ({n}){left}", frac * 100.0) } else { format!("{:.0} %  {stage}{left}", frac * 100.0) }
                 }),
             };
             let bar = Rect::from_min_max(pos2(r.min.x + 8.0, r.min.y + 24.0), pos2(r.max.x - 36.0, r.min.y + 30.0));
-            ui.painter().rect_filled(bar, 3.0, t.field_bg);
             let fill = if err.is_some() && done { t.danger } else { t.accent };
-            let f = if done && err.is_none() { 1.0 } else { frac };
-            ui.painter().rect_filled(Rect::from_min_max(bar.min, pos2(bar.min.x + bar.width() * f, bar.max.y)), 3.0, fill);
+            let f = if done { Some(if err.is_none() { 1.0 } else { frac }) } else { determinate.then_some(frac) };
+            paint_job_bar(ui.painter(), bar, t.field_bg, fill, f, now);
             let col = if err.is_some() { t.danger } else { t.text_dim };
+            let status_painter = ui.painter().with_clip_rect(r.shrink2(vec2(8.0, 1.0)));
             if done {
-                ui.painter().text(pos2(r.min.x + 8.0, r.max.y - 4.0), Align2::LEFT_BOTTOM, &status, Tokens::ui(10.5), col);
+                status_painter.text(pos2(r.min.x + 8.0, r.max.y - 4.0), Align2::LEFT_BOTTOM, &status, Tokens::ui(10.5), col);
             } else {
                 // once a second, with digits of one width, so the counts and the time left don't shuffle the line
                 let (pieces, _) = crate::widgets::tabular_text(ui.painter(), &status, &Tokens::ui(10.5), col);
                 let h = pieces.iter().map(|(_, g)| g.size().y).fold(0.0, f32::max);
-                crate::widgets::paint_tabular(ui.painter(), pos2(r.min.x + 8.0, r.max.y - 4.0 - h / 2.0), pieces, col);
+                crate::widgets::paint_tabular(&status_painter, pos2(r.min.x + 8.0, r.max.y - 4.0 - h / 2.0), pieces, col);
             }
             elems.push((format!("progress.job.{id}"), r, format!("{label}: {status}")));
-            if !done {
+            if !done && !cancelling {
                 let cr = Rect::from_center_size(pos2(r.max.x - 18.0, bar.center().y), vec2(20.0, 20.0));
                 let resp = ui.interact(cr, egui::Id::unique(("progress-cancel", id)), Sense::click());
                 let col = if resp.hovered() { t.danger } else { t.icon };
