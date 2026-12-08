@@ -524,17 +524,28 @@ fn clip_under(app: &FilmcraftApp, pic: Rect, frame: (u32, u32), p: Pos2) -> Opti
     })
 }
 
-/// Non-destructive crop handles. Commit one effect parameter on pointer release.
+/// Non-destructive crop handles. Commit the changed boundaries as one edit on release.
 #[derive(Clone, Copy)]
 struct CropDrag {
     sel: Target,
-    edge: usize,
+    handle: usize,
     start: Pos2,
     values: [f64; 4],
     inverse: Affine,
     size: (u32, u32),
 }
 const CROP_EDGES: [&str; 4] = ["left", "top", "right", "bottom"];
+// In order of the Program monitor's grip positions: TL, TR, BR, BL, top, right, bottom, left.
+const CROP_GRIPS: [(&str, &[usize], CursorIcon); 8] = [
+    ("topLeft", &[0, 1], CursorIcon::ResizeNwSe),
+    ("topRight", &[2, 1], CursorIcon::ResizeNeSw),
+    ("bottomRight", &[2, 3], CursorIcon::ResizeNwSe),
+    ("bottomLeft", &[0, 3], CursorIcon::ResizeNeSw),
+    ("top", &[1], CursorIcon::ResizeVertical),
+    ("right", &[2], CursorIcon::ResizeHorizontal),
+    ("bottom", &[3], CursorIcon::ResizeVertical),
+    ("left", &[0], CursorIcon::ResizeHorizontal),
+];
 
 fn crop_quad(m: &Affine, size: (u32, u32), v: [f64; 4]) -> [Pos2; 4] {
     let (w, h) = (f64::from(size.0), f64::from(size.1));
@@ -542,16 +553,18 @@ fn crop_quad(m: &Affine, size: (u32, u32), v: [f64; 4]) -> [Pos2; 4] {
     [(l,t), (r,t), (r,b), (l,b)].map(|(x,y)| sp(m, Vec2::new(x,y)))
 }
 
-fn crop_value(d: CropDrag, cur: Pos2) -> f64 {
+fn crop_values(d: CropDrag, cur: Pos2) -> [f64; 4] {
     let a = d.inverse.apply(Vec2::new(f64::from(d.start.x), f64::from(d.start.y)));
     let b = d.inverse.apply(Vec2::new(f64::from(cur.x), f64::from(cur.y)));
-    let delta = match d.edge {
-        0 => (b.x-a.x)*100.0/f64::from(d.size.0.max(1)),
-        1 => (b.y-a.y)*100.0/f64::from(d.size.1.max(1)),
-        2 => (a.x-b.x)*100.0/f64::from(d.size.0.max(1)),
-        _ => (a.y-b.y)*100.0/f64::from(d.size.1.max(1)),
-    };
-    (d.values[d.edge]+delta).clamp(0.0, (99.0-d.values[(d.edge+2)%4]).max(0.0))
+    let dx = (b.x - a.x) * 100.0 / f64::from(d.size.0.max(1));
+    let dy = (b.y - a.y) * 100.0 / f64::from(d.size.1.max(1));
+    let deltas = [dx, dy, -dx, -dy];
+    let mut out = d.values;
+    for &edge in CROP_GRIPS[d.handle].1 {
+        let opposite = d.values[(edge + 2) % 4];
+        out[edge] = (out[edge] + deltas[edge]).clamp(0.0, (99.0 - opposite).max(0.0));
+    }
+    out
 }
 
 fn crop_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect, frame: (u32,u32), actions: &mut Vec<(String, Value)>) -> bool {
@@ -572,38 +585,43 @@ fn crop_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect, frame: (u3
     let mut preview = values;
     let drag_key = id.with("drag");
     let mut drag = ui.data(|d| d.get_temp::<CropDrag>(drag_key)).filter(|d| d.sel == sel);
-    for (edge, n) in [7usize,4,5,6].into_iter().enumerate() {
-        let center = handles[n];
-        let hit = Rect::from_center_size(center, vec2(20.0,20.0));
-        let resp = ui.interact(hit, id.with(edge), Sense::drag());
-        app.auto.add(&format!("program.crop.{}",CROP_EDGES[edge]),hit,CROP_EDGES[edge]);
+    for (handle, (name, edges, cursor)) in CROP_GRIPS.into_iter().enumerate() {
+        let center = handles[handle];
+        let hit = Rect::from_center_size(center, vec2(18.0, 18.0));
+        let resp = ui.interact(hit, id.with(handle), Sense::drag());
+        app.auto.add(&format!("program.crop.{name}"), hit, name);
         if resp.hovered() || resp.dragged() {
-            ui.ctx().set_cursor_icon(if edge%2==0 { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical });
+            ui.ctx().set_cursor_icon(cursor);
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
             let start = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).unwrap_or(center);
-            let d = CropDrag {sel,edge,start,values,inverse,size};
-            ui.data_mut(|data| data.insert_temp(drag_key,d));
-            drag=Some(d);
+            let d = CropDrag { sel, handle, start, values, inverse, size };
+            ui.data_mut(|data| data.insert_temp(drag_key, d));
+            drag = Some(d);
         }
-        if let Some(d) = drag.filter(|d| d.edge == edge) {
+        if let Some(d) = drag.filter(|d| d.handle == handle) {
             let cur = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())).unwrap_or(d.start);
-            let value = crop_value(d,cur);
-            preview[edge] = value;
+            preview = crop_values(d, cur);
             if resp.drag_stopped() {
                 ui.data_mut(|data| data.remove::<CropDrag>(drag_key));
-                if !crate::framework::escape_pressed(ui.ctx()) && (value-d.values[edge]).abs()>0.001 {
-                    actions.push(("effects.setParam".into(),json!({"clip":sel.0.0,"effect":sel.1,"param":CROP_EDGES[edge],"value":value})));
+                if !crate::framework::escape_pressed(ui.ctx()) && !crate::framework::escape_arrived(ui.ctx()) {
+                    for (i, edge) in edges.iter().copied().filter(|&e| (preview[e] - values[e]).abs() > 0.001).enumerate() {
+                        actions.push(("effects.setParam".into(), json!({
+                            "clip": sel.0.0, "effect": sel.1, "param": CROP_EDGES[edge], "value": preview[edge],
+                            "merge": "programCrop", "begin": i == 0
+                        })));
+                    }
                 }
             }
         }
     }
-    let q = crop_quad(&m,size,preview);
-    ui.painter().add(egui::Shape::closed_line(q.to_vec(),Stroke::new(1.5,app.tokens.accent)));
-    for n in [7usize,4,5,6] {
-        let hr=Rect::from_center_size(handle_points(&q)[n],vec2(8.0,8.0));
-        ui.painter().rect_filled(hr,1.0,Color32::WHITE);
-        ui.painter().rect_stroke(hr,1.0,Stroke::new(1.0,app.tokens.accent),StrokeKind::Middle);
+    let q = crop_quad(&m, size, preview);
+    ui.painter().add(egui::Shape::closed_line(q.to_vec(), Stroke::new(1.5, app.tokens.accent)));
+    for (n, at) in handle_points(&q).into_iter().enumerate() {
+        let side = if n < 4 { 8.0 } else { 6.0 };
+        let hr = Rect::from_center_size(at, vec2(side, side));
+        ui.painter().rect_filled(hr, 1.0, Color32::WHITE);
+        ui.painter().rect_stroke(hr, 1.0, Stroke::new(1.0, app.tokens.accent), StrokeKind::Middle);
     }
     true
 }

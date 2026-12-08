@@ -11,7 +11,17 @@ Click a preview row to view the proposed cue at its position in the Program moni
 **New caption track** leaves existing captions alone. To regenerate captions without running
 speech recognition again, choose **Replace** with an unlocked caption track and click
 **Regenerate captions**. It replaces the cues using the saved sequence transcript, keeps the
-track and its style, and can be undone in one step.
+track and its style, and can be undone in one step. Edits made to the individual old cues are
+replaced along with their text and timings.
+
+## Style selected captions
+
+Select a cue or Shift-click multiple cues in the caption track or Captions list. In **Properties →
+Appearance**, change the font, font style, size, fill, background box, or outline for those cues.
+Only the changed property is overridden. Unselected cues and the track style are unchanged.
+**Use track style** clears the selected cues' overrides. Cue appearance is saved in the FilmCraft
+project and used in the Program monitor and burned-in exports; simple sidecar formats such as
+SRT still carry timed text rather than FilmCraft's local appearance overrides.
 
 ## Model
 

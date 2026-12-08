@@ -49,6 +49,9 @@ Layers list, the Properties panel shows shared text and appearance controls. Set
 stroke, shadow or other text styling on all selected layers together. A mixed marker indicates
 different starting values. Each change is one undo step. This edits the layer styles: it does not
 replace the words, reposition the layers manually, or remove per-character style overrides.
+Use **Copy Style** on one layer and **Paste Style** on one or several selected text layers to
+reuse those settings. This separate in-app clipboard keeps the style at the playhead, not the
+original text, placement, box dimensions, or animation keyframes.
 
 With several graphic clips selected, the Properties panel shows the first one, and a layer
 property changed there (Font, Font Size, Fill and the rest) is set on the same layer of every

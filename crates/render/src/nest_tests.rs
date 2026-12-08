@@ -218,6 +218,7 @@ fn captions_inside_a_nest_are_part_of_its_picture() {
         text: "NESTED".into(),
         speaker: None,
         cue_id: None,
+        style_overrides: None,
         settings: String::new(),
     });
     r.p.sequence_mut(inner).unwrap().caption_tracks.push(track);
@@ -253,6 +254,7 @@ fn captions_inside_a_nest_are_part_of_its_picture() {
         text: "OUTER".into(),
         speaker: None,
         cue_id: None,
+        style_overrides: None,
         settings: String::new(),
     });
     r.p.sequence_mut(outer).unwrap().caption_tracks.push(outer_track);
@@ -398,6 +400,7 @@ fn a_transformed_nest_keeps_captions_at_its_held_source_time() {
         text: "HELD".into(),
         speaker: None,
         cue_id: None,
+        style_overrides: None,
         settings: String::new(),
     });
     r.p.sequence_mut(inner).unwrap().caption_tracks.push(captions);

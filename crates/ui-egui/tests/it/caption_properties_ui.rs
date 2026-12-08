@@ -51,3 +51,32 @@ fn properties_panel_edits_the_selected_caption() {
     assert_eq!(caps[1]["text"], "Second line", "{caps:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn properties_styles_only_the_selected_cues_at_different_times() {
+    let mut d = Driver::open(demo_session(), builder());
+    let track = d.exec("captions.newTrack", json!({"name":"Titles"}))["track"].as_u64().unwrap();
+    let mut ids = Vec::new();
+    for (seconds, text) in [(0.0, "first"), (2.0, "second"), (4.0, "untouched")] {
+        ids.push(d.exec("captions.add", json!({"track":track,"seconds":seconds,"durationSeconds":1.0,"text":text}))["caption"].as_u64().unwrap());
+    }
+    d.ok("ui.panel.show", json!({"panel": "Properties"}));
+    d.exec("captions.select", json!({"captions":&ids[0..2]}));
+    d.frames(3);
+    for field in ["font", "fontStyle", "size", "fill", "background", "outline"] {
+        assert!(d.has(&format!("properties.caption.style.{field}")), "{field} missing");
+    }
+    d.click("properties.caption.style.size");
+    d.ok("ui.type", json!({"text":"76"}));
+    d.ok("ui.key", json!({"key":"Enter"}));
+    d.frames(3);
+    let cues = d.captions();
+    assert_eq!(cues[0]["styleOverrides"]["size"], 76.0);
+    assert_eq!(cues[1]["styleOverrides"]["size"], 76.0);
+    assert!(cues[2]["styleOverrides"].is_null());
+    assert_eq!(cues[0]["text"], "first");
+    assert_eq!(cues[1]["text"], "second");
+    d.exec("edit.undo", json!({}));
+    assert!(d.captions()[0]["styleOverrides"].is_null());
+}

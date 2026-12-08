@@ -535,3 +535,51 @@ fn caption_style_preset_save_requires_a_persistence_directory() {
     assert!(session.execute("captions.stylePreset.save", json!({"track": "C1", "name": "Temporary"})).is_err());
     assert!(session.caption_style_presets.all().is_empty());
 }
+
+
+#[test]
+fn selected_caption_cues_share_only_the_changed_properties() {
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    let left = s.execute("captions.newTrack", json!({"name":"Left"})).unwrap()["track"].as_u64().unwrap();
+    let right = s.execute("captions.newTrack", json!({"name":"Right"})).unwrap()["track"].as_u64().unwrap();
+    let add = |s: &mut Session, track, seconds, text| {
+        s.execute("captions.add", json!({"track":track,"seconds":seconds,"durationSeconds":1.0,"text":text})).unwrap()["caption"].as_u64().unwrap()
+    };
+    let (one, two, untouched) = (add(&mut s, left, 0.0, "one"), add(&mut s, right, 2.0, "two"), add(&mut s, left, 4.0, "other"));
+    s.execute("captions.setCueStyle", json!({"captions":[one],"font":"Georgia"})).unwrap();
+    s.execute("captions.setCueStyle", json!({"captions":[two],"outline":4.0})).unwrap();
+    s.execute("captions.select", json!({"captions":[one,two]})).unwrap();
+    let response = s.execute("captions.setCueStyle", json!({"size":72.0,"color":"#ff8844"})).unwrap();
+    assert_eq!(response["captions"], 2);
+    let get = |s: &Session, id| {
+        s.active_sequence().unwrap().find_caption(filmcraft_project::ClipId(id)).unwrap().1.style_overrides.clone()
+    };
+    assert_eq!(get(&s, one).unwrap().font.as_deref(), Some("Georgia"));
+    assert_eq!(get(&s, two).unwrap().outline, Some(4.0));
+    for id in [one, two] {
+        let patch = get(&s, id).unwrap();
+        assert_eq!(patch.size, Some(72.0));
+        assert_eq!(patch.color, Some([255, 136, 68, 255]));
+    }
+    assert!(get(&s, untouched).is_none());
+    assert_eq!(s.active_sequence().unwrap().caption_track(filmcraft_project::TrackId(left)).unwrap().style.size, 54.0);
+    let reopened = filmcraft_format::decode(&filmcraft_format::encode(&s.project, true)).unwrap().project;
+    let restored = reopened.sequence(s.state.active_sequence.unwrap()).unwrap();
+    assert_eq!(restored.find_caption(filmcraft_project::ClipId(one)).unwrap().1.style_overrides, get(&s, one));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(get(&s, one).unwrap().size, None);
+    assert_eq!(get(&s, two).unwrap().size, None);
+    assert_eq!(get(&s, one).unwrap().font.as_deref(), Some("Georgia"));
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(get(&s, two).unwrap().size, Some(72.0));
+
+    s.execute("captions.setTrack", json!({"track":right,"locked":true})).unwrap();
+    let before = get(&s, one);
+    assert!(s.execute("captions.setCueStyle", json!({"captions":[one,two],"size":88.0})).is_err());
+    assert_eq!(get(&s, one), before);
+    assert!(s.execute("captions.setCueStyle", json!({"captions":[one],"color":[1, "invalid", 2, 3]})).is_err());
+    assert_eq!(get(&s, one), before);
+    s.execute("captions.setCueStyle", json!({"captions":[one],"reset":true})).unwrap();
+    assert!(get(&s, one).is_none());
+}

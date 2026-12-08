@@ -920,7 +920,7 @@ fn upgrade_caption(s: &mut Session, p: &Value) -> Result<Value> {
     let mut jobs = Vec::new();
     for tr in &seq.caption_tracks {
         for c in tr.captions.iter().filter(|c| ids.contains(&c.id)) {
-            jobs.push((c.clone(), tr.style.clone()));
+            jobs.push((c.clone(), c.effective_style(&tr.style).into_owned()));
         }
     }
     if jobs.is_empty() {

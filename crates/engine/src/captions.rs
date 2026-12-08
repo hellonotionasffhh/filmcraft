@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use filmcraft_captions::{Document, Format};
 use filmcraft_edit as edit;
 use filmcraft_edit::Edge;
-use filmcraft_project::{CaptionAlign, CaptionAnchor, CaptionFormat, CaptionStyle, CaptionTrack, ClipId, SequenceSettings, TrackId};
+use filmcraft_project::{CaptionAlign, CaptionAnchor, CaptionCueStyle, CaptionFormat, CaptionStyle, CaptionTrack, ClipId, SequenceSettings, TrackId};
 use filmcraft_time::{Tick, TimeDisplay, format_time};
 
 use crate::commands::{CommandSpec, always, bad, bool_p, f64_p, has_seq, str_p, time_p, u64_p};
@@ -285,6 +285,90 @@ fn hex(c: [u8; 4]) -> String {
     format!("#{:02x}{:02x}{:02x}{:02x}", c[0], c[1], c[2], c[3])
 }
 
+fn set_selected_cue_style(s: &mut Session, p: &Value) -> Result<Value> {
+    use std::collections::BTreeSet;
+    const CMD: &str = "captions.setCueStyle";
+    let ids: BTreeSet<ClipId> = match p.get("captions") {
+        Some(value) => {
+            let values = value.as_array().ok_or_else(|| bad(CMD, "captions must be an array of cue ids"))?;
+            values.iter().map(|v| v.as_u64().map(ClipId).ok_or_else(|| bad(CMD, "invalid cue id"))).collect::<Result<_>>()?
+        }
+        None => s.state.caption_selection.iter().copied().collect(),
+    };
+    if ids.is_empty() {
+        return Err(bad(CMD, "select at least one caption cue"));
+    }
+    let text = |key: &str| -> Result<Option<String>> {
+        p.get(key)
+            .map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty() && v.chars().count() <= 128 && !v.chars().any(char::is_control))
+                    .map(str::to_string)
+                    .ok_or_else(|| bad(CMD, format!("invalid {key}")))
+            })
+            .transpose()
+    };
+    let number = |key: &str, min: f64, max: f64| -> Result<Option<f32>> {
+        p.get(key)
+            .map(|v| v.as_f64().filter(|v| v.is_finite() && (min..=max).contains(v)).map(|v| v as f32)
+                .ok_or_else(|| bad(CMD, format!("{key} must be between {min} and {max}"))))
+            .transpose()
+    };
+    let boolean = |key: &str| -> Result<Option<bool>> {
+        p.get(key).map(|v| v.as_bool().ok_or_else(|| bad(CMD, format!("{key} must be true or false")))).transpose()
+    };
+    let color = p.get("color").map(|v| {
+        if v.as_array().is_some_and(|channels| {
+            !matches!(channels.len(), 3 | 4) || channels.iter().any(|channel| channel.as_u64().is_none_or(|n| n > 255))
+        }) {
+            return Err(bad(CMD, "invalid fill color"));
+        }
+        parse_color(v).ok_or_else(|| bad(CMD, "invalid fill color"))
+    }).transpose()?;
+    let patch = CaptionCueStyle {
+        font: text("font")?, font_style: text("fontStyle")?, size: number("size", 4.0, 256.0)?,
+        color, background: boolean("background")?, outline: number("outline", 0.0, 40.0)?,
+    };
+    let reset = boolean("reset")?.unwrap_or(false);
+    if !reset && patch == CaptionCueStyle::default() {
+        return Err(bad(CMD, "choose a style property to change"));
+    }
+    let sequence = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let mut present = 0;
+    for track in &sequence.caption_tracks {
+        let count = track.captions.iter().filter(|cue| ids.contains(&cue.id)).count();
+        if count > 0 && track.locked {
+            return Err(bad(CMD, "unlock all selected caption tracks first"));
+        }
+        present += count;
+    }
+    if present != ids.len() {
+        return Err(bad(CMD, "one or more selected captions no longer exist"));
+    }
+    let n = s.edit_sequence("Style Caption Cues", |q, _, _| {
+        let mut changed = 0;
+        for tr in &mut q.caption_tracks {
+            for cue in tr.captions.iter_mut().filter(|cue| ids.contains(&cue.id)) {
+                let mut next = if reset { CaptionCueStyle::default() } else { cue.style_overrides.clone().unwrap_or_default() };
+                if let Some(v) = &patch.font { next.font = Some(v.clone()); }
+                if let Some(v) = &patch.font_style { next.font_style = Some(v.clone()); }
+                if patch.size.is_some() { next.size = patch.size; }
+                if patch.color.is_some() { next.color = patch.color; }
+                if patch.background.is_some() { next.background = patch.background; }
+                if patch.outline.is_some() { next.outline = patch.outline; }
+                let next = (next != CaptionCueStyle::default()).then_some(next);
+                if cue.style_overrides != next {
+                    cue.style_overrides = next;
+                    changed += 1;
+                }
+            }
+        }
+        Ok(changed)
+    })?;
+    Ok(json!({"captions": n}))
+}
+
 /// The caption format of a file, if it is one (extension `.srt` / `.vtt` / `.scc` / `.mcc` /
 /// `.stl` / `.ttml` / `.dfxp` / `.xml`, confirmed by content).
 pub fn detect(path: &str, bytes: &[u8]) -> Option<Format> {
@@ -422,6 +506,7 @@ fn caption_json(s: &Session, c: &filmcraft_project::Caption) -> Value {
         "text": c.text,
         "speaker": c.speaker,
         "settings": c.settings,
+        "styleOverrides": c.style_overrides,
     })
 }
 
@@ -616,6 +701,15 @@ pub fn commands() -> Vec<CommandSpec> {
                 })?;
                 Ok(Value::Null)
             },
+        ),
+        spec(
+            "captions.setCueStyle",
+            "Style Selected Captions",
+            &[],
+            None,
+            r##"{"captions":[id]?,"font":str?,"fontStyle":str?,"size":4..256?,"color":"#rrggbb[aa]"?,"background":bool?,"outline":0..40?,"reset":bool?}"##,
+            has_captions,
+            set_selected_cue_style,
         ),
         spec("captions.copyStyle", "Copy Caption Track Style", &[], None, r#"{"track":id|"C1"?}"#, has_caption_track, |s, p| {
             let tid = track_param(s, p).ok_or_else(|| bad("captions.copyStyle", "no such caption track"))?;

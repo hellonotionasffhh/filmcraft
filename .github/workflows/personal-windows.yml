@@ -13,8 +13,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: personal-windows-${{ github.ref }}
-  cancel-in-progress: true
+  group: personal-windows-followon-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   hold:
     if: ${{ github.event_name == 'push' && !contains(github.event.head_commit.message, '[release build]') && !contains(github.event.head_commit.message, '[validate build]') }}
@@ -186,7 +186,7 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
         shell: pwsh
         env:
-          FILMCRAFT_VERSION: 0.21.1-personal-sprint1
+          FILMCRAFT_VERSION: 0.21.1-personal-sprint2
         run: |
           ./packaging/windows/package.ps1 -Arch x64 -SkipBuild -PortableOnly
           $zip = @(Get-ChildItem dist/release/*-windows-x64-portable.zip -File)
@@ -238,9 +238,9 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
           RUST_MIN_STACK: '16777216'
         run: |
-          $buildArgs = @('--release','--locked','--target','x86_64-pc-windows-msvc','-p','filmcraft-ui-egui','--test','it')
+          $buildArgs = @('--release','--locked','--target','x86_64-pc-windows-msvc','-p','filmcraft-ui-egui','--test','sprint_ui')
           $failed = @()
-          foreach ($module in 'selected_text_layers_share_style_in_the_properties_panel','timeline_expand','status_bar_ui::','caption_review_regenerates_the_chosen_track_from_saved_words','blank_canvas_marquee_selects_text_and_shape_before_a_clip_is_selected','reduced_program_preview_is_visible_and_disappears_at_full_quality','chrome_ui::','perf_ui::','timeline_trim_ui::') {
+          foreach ($module in 'selected_text_layers_share_style_in_the_properties_panel','copying_style_in_properties_pastes_to_selected_layers_without_replacing_words','workspaces_ui::timeline_expan','status_bar_ui::','caption_review_regenerates_the_chosen_track_from_saved_words','properties_styles_only_the_selected_cues_at_different_times','crop_corner_changes_two_boundaries_once_and_preserves_the_other_edges','blank_canvas_marquee_selects_text_and_shape_before_a_clip_is_selected','reduced_program_preview_is_visible_and_disappears_at_full_quality','chrome_ui::','perf_ui::','timeline_trim_ui::') {
             cargo test @buildArgs -- $module --test-threads=2 | Tee-Object -Variable testOutput
             if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^running [1-9][0-9]* tests?')) { $failed += $module }
           }

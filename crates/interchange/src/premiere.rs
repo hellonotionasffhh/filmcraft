@@ -730,6 +730,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions, rate: Option<FrameRate>) -> Re
                         text: item.text.clone().unwrap_or_default(),
                         speaker: None,
                         cue_id: Some(item.object_id.clone()),
+                        style_overrides: None,
                         settings: String::new(),
                     });
                 }

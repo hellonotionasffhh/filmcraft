@@ -151,6 +151,7 @@ fn importing_a_project_remaps_the_editable_relationships_between_sequences_and_a
         text: "A caption".into(),
         speaker: None,
         cue_id: None,
+        style_overrides: None,
         settings: String::new(),
     });
     let submix = TrackId(source.alloc_id());

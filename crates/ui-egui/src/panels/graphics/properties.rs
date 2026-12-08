@@ -1,12 +1,19 @@
 use super::*;
 use filmcraft_engine::graphics::is_text_layer_style;
 use filmcraft_project::graphic_design::{CharStyle, char_style_at, range_styles};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------------------------
 // Properties / Essential Graphics
 // ---------------------------------------------------------------------------------------------
 
 const ROW: f32 = 28.0;
+
+/// The in-app style clipboard is separate from copied clips, media, and system clipboard text.
+fn text_style_clipboard() -> egui::Id {
+    egui::Id::unique("gfx-text-style-clipboard")
+}
+
 
 fn pv(e: &EffectInstance, id: &str, mt: Tick) -> ParamValue {
     e.params.get(id).map(|p| p.value_at(mt)).or_else(|| e.def().and_then(|d| d.param(id)).map(|d| d.default.clone())).unwrap_or(ParamValue::Float(0.0))
@@ -747,6 +754,32 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     cx.actions.push(("graphics.setText".into(), json!({"clip": clip.0, "layer": l, "text": s, "merge": true})));
                 }
             }
+            if !app.ui.gfx_edit.as_ref().is_some_and(|ed| ed.clip == clip.0) {
+                let copied = ui.ctx().data(|d| d.get_temp::<Arc<Value>>(text_style_clipboard()));
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    let copy = ui.add_enabled(!batch && group.len() <= 1, egui::Button::new(tl!("Copy Style")).small());
+                    cx.autos.push(("graphics.copyTextStyle".into(), copy.rect, tl!("Copy Style").to_string()));
+                    if copy.clicked() {
+                        cx.actions.push(("graphics.textStyle".into(), json!({"clip": clip.0, "layer": l})));
+                    }
+                    let paste = ui.add_enabled(copied.is_some(), egui::Button::new(tl!("Paste Style")).small());
+                    cx.autos.push(("graphics.pasteTextStyle".into(), paste.rect, tl!("Paste Style").to_string()));
+                    if paste.clicked()
+                        && let Some(props) = copied.as_deref()
+                    {
+                        let p = if group.len() > 1 {
+                            json!({"clip": clip.0, "layer": l, "props": props})
+                        } else if batch {
+                            let layers: Vec<_> = style_layers.iter().map(|(l, _)| *l).collect();
+                            json!({"clip": clip.0, "layers": layers, "props": props})
+                        } else {
+                            json!({"clip": clip.0, "layers": [l], "props": props})
+                        };
+                        cx.actions.push(("graphics.set".into(), p));
+                    }
+                });
+            }
             let family = match cx.value("font") {
                 ParamValue::Text(f) => f,
                 _ => String::new(),
@@ -932,8 +965,13 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             p["begin"] = json!(begun != press);
             wrote = true;
         }
-        if let Err(e) = app.session.execute(&cmd, p) {
-            app.ui.status = e.to_string();
+        match app.session.execute(&cmd, p) {
+            Ok(style) if cmd == "graphics.textStyle" => {
+                ui.ctx().data_mut(|d| d.insert_temp(text_style_clipboard(), Arc::new(style)));
+                app.ui.status = tl!("Text style copied").to_string();
+            }
+            Ok(_) => {}
+            Err(e) => app.ui.status = e.to_string(),
         }
     }
     if down && (wrote || begun.is_some()) {

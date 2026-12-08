@@ -47,7 +47,7 @@ pub fn add_caption(seq: &mut Sequence, track: TrackId, start: Tick, duration: Ti
         return Err(EditError::TooShort);
     }
     let id = ClipId(ctx.alloc());
-    t.captions.push(Caption { id, start, duration: dur, text: text.to_string(), speaker: None, cue_id: None, settings: String::new() });
+    t.captions.push(Caption { id, start, duration: dur, text: text.to_string(), speaker: None, cue_id: None, style_overrides: None, settings: String::new() });
     t.sort();
     Ok(id)
 }
@@ -373,6 +373,7 @@ mod tests {
                 text: t.to_string(),
                 speaker: None,
                 cue_id: None,
+                style_overrides: None,
                 settings: String::new(),
             });
         }
@@ -458,6 +459,7 @@ mod tests {
             text: t.into(),
             speaker: None,
             cue_id: Some("x".into()),
+            style_overrides: None,
             settings: String::new(),
         };
         // across a's tail and all of b; then inside c (c is split around it)

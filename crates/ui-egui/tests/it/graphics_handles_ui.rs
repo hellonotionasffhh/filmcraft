@@ -2047,6 +2047,38 @@ fn selected_text_layers_share_style_in_the_properties_panel() {
     assert_eq!(layer_texts(&mut d, clip), ["First", "Second", "Third"]);
 }
 
+#[test]
+fn copying_style_in_properties_pastes_to_selected_layers_without_replacing_words() {
+    let mut d = Driver::new();
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    let clip = d.exec("graphics.newText", json!({"text": "Palette", "position": [410, 300], "size": 83}))["clip"].as_u64().unwrap();
+    d.exec("graphics.newText", json!({"clip": clip, "text": "First", "position": [800, 350], "size": 110}));
+    d.exec("graphics.newText", json!({"clip": clip, "text": "Second", "position": [1150, 620], "size": 125}));
+    d.exec("graphics.set", json!({"clip": clip, "layer": 0, "props": {"fill_color": "#4769ab", "stroke": true, "shadow": true}}));
+    d.select(clip);
+    d.ok("ui.set", json!({"focused": "Properties"}));
+    d.ok("ui.menu.invoke", json!({"id": "window.maximizeFrame"}));
+    d.frames(4);
+    crate::support::reveal_in_panel(&mut d, "graphics.copyTextStyle");
+    d.ok("ui.click", json!({"id": "graphics.copyTextStyle"}));
+    d.frames(3);
+    d.exec("graphics.selectLayer", json!({"clip": clip, "layers": [1, 2]}));
+    d.frames(3);
+    let old = d.harness.state().session.project.clone();
+    let undo = d.harness.state().session.history.undo.len();
+    crate::support::reveal_in_panel(&mut d, "graphics.pasteTextStyle");
+    d.ok("ui.click", json!({"id": "graphics.pasteTextStyle"}));
+    d.frames(3);
+    let src = d.exec("graphics.textStyle", json!({"clip": clip, "layer": 0}));
+    for l in [1, 2] {
+        assert_eq!(d.exec("graphics.textStyle", json!({"clip": clip, "layer": l})), src);
+    }
+    assert_eq!(layer_texts(&mut d, clip), ["Palette", "First", "Second"]);
+    assert_eq!(d.harness.state().session.history.undo.len(), undo + 1);
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.harness.state().session.project, old);
+}
+
 /// #2186: Shift-click adds layers of a graphic to the selection, Cmd/Ctrl-click takes them out,
 /// and dragging a selected layer moves every selected layer together, as one undo step.
 #[test]

@@ -207,6 +207,7 @@ fn caption_tracks_roundtrip() {
         text: "Hello\n<i>world</i>".into(),
         speaker: Some("Ann".into()),
         cue_id: Some("1".into()),
+        style_overrides: None,
         settings: "line:90%".into(),
     });
     p.sequence_mut(seq).unwrap().caption_tracks.push(ct);
@@ -455,6 +456,7 @@ fn reassigned_sequence_ids_are_all_new_and_its_references_follow_them() {
         text: "Hello".into(),
         speaker: None,
         cue_id: None,
+        style_overrides: None,
         settings: String::new(),
     });
     let seq_marker = marker(p.alloc_id());

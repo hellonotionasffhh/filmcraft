@@ -117,6 +117,49 @@ impl Default for CaptionStyle {
     }
 }
 
+/// Local overrides for a single cue. Unset fields continue to follow the track style, even
+/// after a track preset or a later bulk edit changes a different field.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptionCueStyle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline: Option<f32>,
+}
+impl CaptionCueStyle {
+    pub fn apply_to(&self, track_style: &CaptionStyle) -> CaptionStyle {
+        let mut style = track_style.clone();
+        if let Some(font) = &self.font {
+            style.font.clone_from(font);
+        }
+        if let Some(font_style) = &self.font_style {
+            style.font_style.clone_from(font_style);
+        }
+        if let Some(size) = self.size.filter(|v| v.is_finite()) {
+            style.size = size.clamp(4.0, 256.0);
+        }
+        if let Some(color) = self.color {
+            style.color = color;
+        }
+        if let Some(background) = self.background {
+            style.background = background;
+        }
+        if let Some(outline) = self.outline.filter(|v| v.is_finite()) {
+            style.outline = outline.clamp(0.0, 40.0);
+        }
+        style
+    }
+}
+
 /// One caption block on a caption track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Caption {
@@ -132,6 +175,9 @@ pub struct Caption {
     /// WebVTT cue identifier, kept for round trips.
     #[serde(default)]
     pub cue_id: Option<String>,
+    /// Optional per-cue style, leaving all unset properties linked to the track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_overrides: Option<CaptionCueStyle>,
     /// WebVTT cue settings (`line:90% align:start`…), kept verbatim.
     #[serde(default)]
     pub settings: String,
@@ -143,6 +189,12 @@ impl Caption {
     }
     pub fn range(&self) -> TimeRange {
         TimeRange::new(self.start, self.duration)
+    }
+    pub fn effective_style<'a>(&self, track_style: &'a CaptionStyle) -> std::borrow::Cow<'a, CaptionStyle> {
+        self.style_overrides.as_ref().map_or_else(
+            || std::borrow::Cow::Borrowed(track_style),
+            |patch| std::borrow::Cow::Owned(patch.apply_to(track_style)),
+        )
     }
     /// The caption's text with markup removed and entities decoded (what is drawn).
     pub fn plain_lines(&self) -> Vec<String> {
@@ -343,6 +395,7 @@ mod tests {
                 text: format!("c{i}"),
                 speaker: None,
                 cue_id: None,
+                style_overrides: None,
                 settings: String::new(),
             });
         }
@@ -364,6 +417,7 @@ mod tests {
                 text: String::new(),
                 speaker: None,
                 cue_id: None,
+                style_overrides: None,
                 settings: String::new(),
             });
         }

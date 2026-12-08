@@ -484,9 +484,8 @@ pub fn caption_selected(app: &FilmcraftApp) -> bool {
     app.session.active_sequence().is_some_and(|q| app.session.state.caption_selection.iter().any(|c| q.find_caption(*c).is_some()))
 }
 
-/// The Properties panel for the first selected caption (#1846): its text and in/out timecodes,
-/// edited with the same `captions.*` commands as the Captions tab. The style belongs to the caption
-/// track and stays in the Captions tab.
+/// Caption Properties: text and timing for the first cue; appearance changes apply to every
+/// selected cue without changing the track style or unselected cues.
 pub fn caption_properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let project = app.session.project.clone();
@@ -498,55 +497,173 @@ pub fn caption_properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect)
     let tc = |x: filmcraft_time::Tick| format_time(x, rate, df, TimeDisplay::Timecode, 48_000);
     let mut actions: Vec<(String, Value)> = Vec::new();
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(14.0, 8.0))).id_salt("props-caption"));
-    let (hr, _) = bui.allocate_exact_size(vec2(bui.available_width(), 30.0), Sense::hover());
-    bui.painter().text(pos2(hr.min.x, hr.center().y), Align2::LEFT_CENTER, format!("C{} · {}", track_idx + 1, track_name), Tokens::semibold(12.5), t.text);
-    bui.label(egui::RichText::new(tl!("Text")).size(12.0).color(t.text_dim));
-    let key = egui::Id::unique(("props-cap-text", c.id.0));
-    let mut buf = bui.data(|d| d.get_temp::<String>(key)).unwrap_or_else(|| c.text.clone());
-    let resp = crate::widgets::accessible_name(
-        bui.add(egui::TextEdit::multiline(&mut buf).id(key.with("te")).desired_rows(3).desired_width(bui.available_width()).font(Tokens::ui(12.5))),
-        "Caption text",
-    );
-    app.auto.add("properties.caption.text", resp.rect, &c.text);
-    if resp.has_focus() {
-        bui.data_mut(|d| d.insert_temp(key, buf.clone()));
-    } else {
-        bui.data_mut(|d| d.remove::<String>(key));
-    }
-    if resp.lost_focus() && buf != c.text {
-        actions.push(("captions.setText".into(), json!({"caption": c.id.0, "text": buf})));
-    }
-    bui.horizontal(|ui|{
-        ui.label("Drag selected captions in Program monitor");
-        if ui.small_button("Reset position").clicked(){actions.push(("captions.place".into(),json!({"reset":true})));}
-    });
-    bui.add_space(8.0);
-    for (edge, label, val) in [("in", tl!("In"), c.start), ("out", tl!("Out"), c.end())] {
-        bui.horizontal(|ui| {
-            ui.add_sized(vec2(70.0, 22.0), egui::Label::new(egui::RichText::new(label).size(12.0).color(t.text_dim)));
-            let key = egui::Id::unique(("props-cap-tc", c.id.0, edge));
-            let mut buf = ui.data(|d| d.get_temp::<String>(key)).unwrap_or_else(|| tc(val));
-            let resp = crate::widgets::accessible_name(
-                ui.add(egui::TextEdit::singleline(&mut buf).id(key.with("te")).desired_width(100.0).font(Tokens::mono(11.5))),
-                if edge == "in" { "In" } else { "Out" },
-            );
-            app.auto.add(&format!("properties.caption.{edge}"), resp.rect, &tc(val));
-            if resp.has_focus() {
-                ui.data_mut(|d| d.insert_temp(key, buf.clone()));
-            } else {
-                ui.data_mut(|d| d.remove::<String>(key));
-            }
-            if resp.lost_focus() && buf.trim() != tc(val) {
-                let k = if edge == "in" { "startTimecode" } else { "endTimecode" };
-                actions.push(("captions.setTimes".into(), json!({"caption": c.id.0, k: buf.trim()})));
-            }
+    egui::ScrollArea::vertical().id_salt("caption-properties-scroll").auto_shrink([false, false]).show(&mut bui, |bui| {
+        let (hr, _) = bui.allocate_exact_size(vec2(bui.available_width(), 30.0), Sense::hover());
+        bui.painter().text(pos2(hr.min.x, hr.center().y), Align2::LEFT_CENTER, format!("C{} · {}", track_idx + 1, track_name), Tokens::semibold(12.5), t.text);
+        bui.label(egui::RichText::new(tl!("Text")).size(12.0).color(t.text_dim));
+        if app.session.state.caption_selection.len() > 1 {
+            bui.label("Text and timecodes below are for the first selected cue.");
+        }
+        let key = egui::Id::unique(("props-cap-text", c.id.0));
+        let mut buf = bui.data(|d| d.get_temp::<String>(key)).unwrap_or_else(|| c.text.clone());
+        let resp = crate::widgets::accessible_name(
+            bui.add(egui::TextEdit::multiline(&mut buf).id(key.with("te")).desired_rows(3).desired_width(bui.available_width()).font(Tokens::ui(12.5))),
+            "Caption text",
+        );
+        app.auto.add("properties.caption.text", resp.rect, &c.text);
+        if resp.has_focus() {
+            bui.data_mut(|d| d.insert_temp(key, buf.clone()));
+        } else {
+            bui.data_mut(|d| d.remove::<String>(key));
+        }
+        if resp.lost_focus() && buf != c.text {
+            actions.push(("captions.setText".into(), json!({"caption": c.id.0, "text": buf})));
+        }
+        bui.horizontal(|ui|{
+            ui.label("Drag selected captions in Program monitor");
+            if ui.small_button("Reset position").clicked(){actions.push(("captions.place".into(),json!({"reset":true})));}
         });
-    }
-    bui.horizontal(|ui| {
-        ui.add_sized(vec2(70.0, 22.0), egui::Label::new(egui::RichText::new(tl!("Duration")).size(12.0).color(t.text_dim)));
-        ui.label(egui::RichText::new(tc(c.duration)).font(Tokens::mono(11.5)).color(t.text));
+        bui.add_space(8.0);
+        for (edge, label, val) in [("in", tl!("In"), c.start), ("out", tl!("Out"), c.end())] {
+            bui.horizontal(|ui| {
+                ui.add_sized(vec2(70.0, 22.0), egui::Label::new(egui::RichText::new(label).size(12.0).color(t.text_dim)));
+                let key = egui::Id::unique(("props-cap-tc", c.id.0, edge));
+                let mut buf = ui.data(|d| d.get_temp::<String>(key)).unwrap_or_else(|| tc(val));
+                let resp = crate::widgets::accessible_name(
+                    ui.add(egui::TextEdit::singleline(&mut buf).id(key.with("te")).desired_width(100.0).font(Tokens::mono(11.5))),
+                    if edge == "in" { "In" } else { "Out" },
+                );
+                app.auto.add(&format!("properties.caption.{edge}"), resp.rect, &tc(val));
+                if resp.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(key, buf.clone()));
+                } else {
+                    ui.data_mut(|d| d.remove::<String>(key));
+                }
+                if resp.lost_focus() && buf.trim() != tc(val) {
+                    let k = if edge == "in" { "startTimecode" } else { "endTimecode" };
+                    actions.push(("captions.setTimes".into(), json!({"caption": c.id.0, k: buf.trim()})));
+                }
+            });
+        }
+        bui.horizontal(|ui| {
+            ui.add_sized(vec2(70.0, 22.0), egui::Label::new(egui::RichText::new(tl!("Duration")).size(12.0).color(t.text_dim)));
+            ui.label(egui::RichText::new(tc(c.duration)).font(Tokens::mono(11.5)).color(t.text));
+        });
+        bui.separator();
+        if let Some(track) = seq.caption_track(track_id) {
+            selected_caption_appearance(app, bui, seq, c, track, &mut actions);
+        }
     });
     run(app, ui, actions);
+}
+
+fn selected_caption_appearance(
+    app: &mut FilmcraftApp,
+    ui: &mut egui::Ui,
+    seq: &filmcraft_project::Sequence,
+    first: &filmcraft_project::Caption,
+    first_track: &filmcraft_project::CaptionTrack,
+    actions: &mut Vec<(String, Value)>,
+) {
+    // Caption selections can span many timestamps. Walk the tracks once instead of looking
+    // up every selected id with a linear find in its track on every UI frame.
+    let selected: std::collections::HashSet<_> = app.session.state.caption_selection.iter().copied().collect();
+    let base = first.effective_style(&first_track.style);
+    let (mut locked, mut has_override) = (false, false);
+    let mut mixed = [false; 6];
+    let mut targets = Vec::with_capacity(selected.len());
+    for track in &seq.caption_tracks {
+        for cue in track.captions.iter().filter(|cue| selected.contains(&cue.id)) {
+            targets.push(cue.id.0);
+            locked |= track.locked;
+            has_override |= cue.style_overrides.is_some();
+            if mixed.iter().all(|v| *v) {
+                continue;
+            }
+            let style = cue.effective_style(&track.style);
+            mixed[0] |= style.font != base.font;
+            mixed[1] |= style.font_style != base.font_style;
+            mixed[2] |= style.size != base.size;
+            mixed[3] |= style.color != base.color;
+            mixed[4] |= style.background != base.background;
+            mixed[5] |= style.outline != base.outline;
+        }
+    }
+    let [mixed_fonts, mixed_font_style, mixed_size, mixed_fill, mixed_box, mixed_outline] = mixed;
+    let mut set = |key: &str, value: Value| {
+        let mut params = json!({"captions": targets});
+        params[key] = value;
+        actions.push(("captions.setCueStyle".into(), params));
+    };
+    ui.strong(if targets.len() == 1 { "Cue appearance".into() } else { format!("Appearance · {} cues", targets.len()) });
+    if locked {
+        ui.label("Unlock the selected caption tracks to change their cues.");
+        return;
+    }
+    let label = if mixed_fonts { "Mixed fonts" } else { &base.font };
+    let r = egui::ComboBox::from_id_salt("cap-cue-font").width(ui.available_width().max(80.0) - 8.0)
+        .selected_text(label).show_ui(ui, |ui| {
+            if !filmcraft_text::fonts::system_scanned() {
+                filmcraft_text::fonts::scan_system();
+            }
+            for (font, _) in filmcraft_text::families().into_iter().filter(|(font, _)| !font.starts_with('.')) {
+                let r = ui.selectable_label(!mixed_fonts && font.eq_ignore_ascii_case(&base.font), &font);
+                let visible = r.rect.intersect(ui.clip_rect());
+                if visible.is_positive() {
+                    app.auto.add(&format!("properties.caption.style.font.option.{font}"), visible, &font);
+                }
+                if r.clicked() { set("font", json!(font)); }
+            }
+        });
+    app.auto.add("properties.caption.style.font", r.response.rect, "Selected captions font");
+    let label = if mixed_font_style { "Mixed styles" } else { &base.font_style };
+    let r = egui::ComboBox::from_id_salt("cap-cue-face").width(ui.available_width().max(80.0) - 8.0)
+        .selected_text(label).show_ui(ui, |ui| {
+            let options = if mixed_fonts {
+                vec!["Regular".into(), "Medium".into(), "SemiBold".into(), "Bold".into(), "Italic".into()]
+            } else {
+                filmcraft_text::families().into_iter().find(|(family, _)| family.eq_ignore_ascii_case(&base.font))
+                    .map_or_else(|| vec!["Regular".into(), "SemiBold".into(), "Bold".into(), "Italic".into()], |(_, faces)| faces)
+            };
+            for style in options {
+                if ui.selectable_label(!mixed_font_style && style.eq_ignore_ascii_case(&base.font_style), &style).clicked() {
+                    set("fontStyle", json!(style));
+                }
+            }
+        });
+    app.auto.add("properties.caption.style.fontStyle", r.response.rect, "Selected captions font style");
+    ui.horizontal_wrapped(|ui| {
+        let mut size = base.size;
+        let label = if mixed_size { "Size (mixed) " } else { "Size " };
+        let r = ui.add(crate::widgets::number_drag(&mut size).range(4.0..=256.0).speed(0.5).prefix(label).suffix(" px"));
+        app.auto.add("properties.caption.style.size", r.rect, "Selected captions size");
+        if (r.drag_stopped() || (r.changed() && !r.dragged())) && !crate::framework::escape_pressed(ui.ctx()) {
+            set("size", json!(size));
+        }
+        ui.label(if mixed_fill { "Fill (mixed)" } else { "Fill" });
+        let [red, green, blue, alpha] = base.color;
+        let mut fill = Color32::from_rgba_unmultiplied(red, green, blue, alpha);
+        let r = egui::color_picker::color_edit_button_srgba(ui, &mut fill, egui::color_picker::Alpha::OnlyBlend);
+        app.auto.add("properties.caption.style.fill", r.rect, "Selected captions fill");
+        if r.changed() { set("color", json!(fill.to_srgba_unmultiplied())); }
+    });
+    ui.horizontal_wrapped(|ui| {
+        let mut background = base.background;
+        let label = if mixed_box { "Box (mixed)" } else { "Box" };
+        let r = ui.checkbox(&mut background, label);
+        app.auto.add("properties.caption.style.background", r.rect, "Selected captions background");
+        if r.changed() { set("background", json!(background)); }
+        let mut outline = base.outline;
+        let label = if mixed_outline { "Outline (mixed) " } else { "Outline " };
+        let r = ui.add(crate::widgets::number_drag(&mut outline).range(0.0..=40.0).speed(0.1).prefix(label));
+        app.auto.add("properties.caption.style.outline", r.rect, "Selected captions outline");
+        if (r.drag_stopped() || (r.changed() && !r.dragged())) && !crate::framework::escape_pressed(ui.ctx()) {
+            set("outline", json!(outline));
+        }
+    });
+    let r = ui.add_enabled(has_override, egui::Button::new("Use track style"));
+    app.auto.add("properties.caption.style.reset", r.rect, "Reset selected captions to their track style");
+    if r.clicked() { set("reset", json!(true)); }
 }
 
 /// A caption's text in reading order ([`crate::rtl::Lines`]) in place of its `TextEdit`, which
@@ -1050,7 +1167,7 @@ pub fn review_windows(app:&mut FilmcraftApp,ctx:&egui::Context) {
                 });
             app.auto.add("text.captionReview.destination", response.response.rect, "Caption destination");
             if destination.is_some() {
-                ui.label("Replace this track's captions using the saved transcript. The track style stays. Undo restores the old captions.");
+                ui.label("Replace this track's cues using the saved transcript. Track style stays; cue-specific edits are replaced. Undo restores the old cues.");
             }
             let response = ui.add_enabled(!review.blocks.is_empty(), egui::Button::new(if destination.is_some() { "Regenerate captions" } else { "Create captions" }));
             app.auto.add("text.captionReview.apply", response.rect, "Apply caption settings");

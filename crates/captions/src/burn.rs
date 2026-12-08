@@ -117,6 +117,8 @@ pub fn render_caption(c: &Caption, style: &CaptionStyle, w: usize, h: usize) -> 
     if w == 0 || h == 0 {
         return None;
     }
+    let effective = c.effective_style(style);
+    let style = effective.as_ref();
     let scale = h as f32 / 1080.0;
     let px = (style.size.clamp(4.0, MAX_CAPTION_SIZE_1080) * scale).clamp(4.0, h as f32);
     let max_w = w as f32 * 0.9;
@@ -308,7 +310,21 @@ mod tests {
     use filmcraft_project::{CaptionFormat, ClipId, TrackId};
 
     fn cap(text: &str) -> Caption {
-        Caption { id: ClipId(1), start: Tick(0), duration: Tick(100), text: text.into(), speaker: None, cue_id: None, settings: String::new() }
+        Caption { id: ClipId(1), start: Tick(0), duration: Tick(100), text: text.into(), speaker: None, cue_id: None, style_overrides: None, settings: String::new() }
+    }
+
+    #[test]
+    fn cue_override_uses_the_same_renderer_as_an_equivalent_track_style() {
+        let text = cap("Caption look");
+        let track = CaptionStyle { background: false, ..CaptionStyle::default() };
+        let patch = filmcraft_project::CaptionCueStyle {
+            size: Some(82.0), color: Some([255, 40, 15, 255]), ..Default::default()
+        };
+        let reference = patch.apply_to(&track);
+        let mut styled = text.clone();
+        styled.style_overrides = Some(patch);
+        assert_ne!(render_caption(&styled, &track, 640, 360), render_caption(&text, &track, 640, 360));
+        assert_eq!(render_caption(&styled, &track, 640, 360), render_caption(&text, &reference, 640, 360));
     }
 
     #[test]

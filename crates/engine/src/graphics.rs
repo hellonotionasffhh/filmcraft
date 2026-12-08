@@ -258,6 +258,37 @@ pub fn is_text_layer_style(id: &str) -> bool {
         .is_some_and(|param| matches!(param.group, Some("Text" | "Appearance")))
 }
 
+/// Copy the layer's editable text and appearance values at one timeline time. The returned
+/// object can be passed unchanged as `graphics.set` props, with any text layer as its target.
+fn text_style(s: &Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "graphics.textStyle";
+    let clip = target_clip(s, p).ok_or_else(|| bad(CMD, "no graphic clip"))?;
+    let (_, layer) = layer_effect_index(s, clip, p)?;
+    let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let (_, it) = seq.find_item(clip).ok_or_else(|| bad(CMD, "no such clip"))?;
+    let e = &it.effects[layer];
+    if e.effect != graphic::TEXT_LAYER {
+        return Err(bad(CMD, "select one text layer to copy its style"));
+    }
+    let def = e.def().ok_or_else(|| bad(CMD, "no text layer definition"))?;
+    let at = time_p(s, p, "").unwrap_or_else(|| s.playhead());
+    let mt = it.effect_time_at(at.clamp(it.start, it.end() - Tick(1)));
+    let props = def.params.iter().filter(|d| is_text_layer_style(d.id)).filter_map(|d| {
+        let v = e.param(d.id).map(|p| p.value_at(mt)).unwrap_or_else(|| d.default.clone());
+        let v = match v {
+            ParamValue::Float(x) => json!(x),
+            ParamValue::Color(x) => json!(x),
+            ParamValue::Bool(x) => json!(x),
+            ParamValue::Choice(x) => json!(x),
+            ParamValue::Text(x) => json!(x),
+            // Clipboard styles carry scalar styling, never content or layout geometry.
+            _ => return None,
+        };
+        Some((d.id.to_string(), v))
+    }).collect();
+    Ok(Value::Object(props))
+}
+
 fn text_style_targets(s: &Session, p: &Value) -> Result<Vec<(ClipId, usize)>> {
     const CMD: &str = "graphics.set";
     if p.get("clips").is_some() || p.get("layer").is_some() {
@@ -1531,6 +1562,12 @@ pub fn commands() -> Vec<CommandSpec> {
                 let space = p.get("space").and_then(Value::as_bool).unwrap_or(false);
                 distribute_layers(s, p, vertical, space)
             },
+        ),
+        query(
+            "graphics.textStyle",
+            "Read Text Layer Style",
+            r#"{"clip":id?,"layer":n|name?,"time":ticks?} (returns only typography and appearance, for graphics.set props)"#,
+            |s, p| text_style(s, p),
         ),
         query("graphics.list", "List Graphic Layers", r#"{"clip":id?}"#, |s, p| {
             let clip = target_clip(s, p).ok_or_else(|| bad("graphics.list", "no graphic clip"))?;

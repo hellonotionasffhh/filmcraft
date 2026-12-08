@@ -745,3 +745,31 @@ fn corner_pin_handles_move_its_corners() {
     let after: Vec<(f64, f64)> = ["upper_left", "upper_right", "lower_right", "lower_left"].iter().map(|p| d.point(clip, "corner_pin", p)).collect();
     assert_eq!(after, pins);
 }
+
+#[test]
+fn crop_corner_changes_two_boundaries_once_and_preserves_the_other_edges() {
+    let mut d = Driver::demo();
+    let (clip, _) = d.first_clip();
+    d.exec("effects.setParam", json!({"clip": clip, "effect": "motion", "param": "scale", "value": 50.0}));
+    d.exec("effects.apply", json!({"clips": [clip], "effect": "crop"}));
+    d.exec("effects.select", json!({"clip": clip, "effect": "crop"}));
+    d.frames(3);
+    let undo = d.undo_len();
+    d.drag("program.crop.topLeft", 24.0, 18.0);
+    assert!(d.num(clip, "crop", "left") > 0.0);
+    assert!(d.num(clip, "crop", "top") > 0.0);
+    assert_eq!(d.num(clip, "crop", "right"), 0.0);
+    assert_eq!(d.num(clip, "crop", "bottom"), 0.0);
+    assert_eq!(d.undo_len(), undo + 1, "both crop boundaries use one undo item");
+    d.drag("program.crop.bottomRight", -15.0, -12.0);
+    assert!(d.num(clip, "crop", "right") > 0.0);
+    assert!(d.num(clip, "crop", "bottom") > 0.0);
+    assert_eq!(d.undo_len(), undo + 2, "a new corner drag starts a fresh undo item");
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.num(clip, "crop", "right"), 0.0);
+    assert_eq!(d.num(clip, "crop", "bottom"), 0.0);
+    assert!(d.num(clip, "crop", "left") > 0.0);
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.num(clip, "crop", "left"), 0.0);
+    assert_eq!(d.num(clip, "crop", "top"), 0.0);
+}

@@ -314,6 +314,45 @@ fn set_on_selected_text_layers_is_atomic_and_keeps_their_distinct_text() {
     }
 }
 
+/// The clipboard translates layer styling to command props without copying words or layout.
+#[test]
+fn copy_text_style_omits_content_and_layout_and_pastes_in_one_undo_step() {
+    let mut s = demo();
+    let clip = s.execute("graphics.newText", json!({"text": "Style donor", "position": [400, 300]})).unwrap()["clip"].as_u64().unwrap();
+    s.execute("graphics.newText", json!({"clip": clip, "text": "One", "position": [600, 250], "box": [500, 420]})).unwrap();
+    s.execute("graphics.newText", json!({"clip": clip, "text": "Two", "position": [850, 460]})).unwrap();
+    s.execute("graphics.set", json!({"clip": clip, "layer": 0, "props": {
+        "font": "Inter", "size": 123, "fill_color": [0.2, 0.4, 0.6, 1.0], "shadow": true, "shadow_blur": 20,
+        "stroke": true, "stroke_width": 12, "rotation": 45
+    }})).unwrap();
+    for i in [1, 2] {
+        // Keep an explicitly moved anchor, so the font update won't recenter the pivot.
+        s.execute("graphics.set", json!({"clip": clip, "layer": i, "props": {"anchor": [1, 2]}})).unwrap();
+    }
+    let before = s.project.clone();
+    let old = layers(&s, ClipId(clip));
+    let undo = s.history.undo.len();
+    let donor = s.execute("graphics.textStyle", json!({"clip": clip, "layer": 0})).unwrap();
+    for excluded in ["text", "name", "position", "anchor", "box_width", "box_height", "rotation", "scale"] {
+        assert!(donor.get(excluded).is_none(), "must not copy {excluded}");
+    }
+    assert_eq!(donor["size"], json!(123.0));
+    assert_eq!(donor["shadow_blur"], json!(20.0));
+    assert_eq!(donor["font"], json!("Inter"));
+    assert_eq!(s.history.undo.len(), undo, "copy isn't a project edit");
+    s.execute("graphics.set", json!({"clip": clip, "layers": [1, 2], "props": donor})).unwrap();
+    let after = layers(&s, ClipId(clip));
+    for i in [1, 2] {
+        assert_eq!(text_of(&after[i]), ["", "One", "Two"][i]);
+        assert_eq!(after[i].transform.position, old[i].transform.position);
+        assert_eq!(after[i].transform.rotation, old[i].transform.rotation);
+        assert_eq!(s.execute("graphics.textStyle", json!({"clip": clip, "layer": i})).unwrap(), donor);
+    }
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo for pasting into every selected layer");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.project, before);
+}
+
 #[test]
 fn align_and_distribute_layers() {
     let mut s = demo();
