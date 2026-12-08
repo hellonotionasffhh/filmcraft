@@ -59,8 +59,12 @@ pub(super) fn draw_top(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, se
         let button = Rect::from_min_size(pos2(rect.min.x + hw - 27.0, rect.min.y + 3.0), vec2(22.0, 22.0));
         let title = tl!("Return to Original Playhead");
         let time = format_time(origin, rate, seq.settings.drop_frame, seq.settings.display, seq.settings.sample_rate as i64);
-        let resp = ui.put(button, egui::Button::new("↶"))
+        let resp = ui.interact(button, tc_id.with("return"), Sense::click())
             .on_hover_text(format!("{title} · {time}"));
+        if resp.hovered() || resp.has_focus() {
+            p.rect_filled(button, 4.0, t.hover);
+        }
+        icons::paint(&p, button.shrink(4.0), Icon::Undo, t.text);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), title));
         app.auto.add("timeline.followScroll.return", button, title);
         if resp.clicked() {

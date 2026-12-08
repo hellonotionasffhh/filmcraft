@@ -985,12 +985,37 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let key = egui::Id::unique("personal-smart-edit-options");
     let mut options = ui.data(|d| d.get_temp::<SmartEditOptions>(key)).unwrap_or_default();
     let speech = filmcraft_speech_available(app);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(10.0)).id_salt("personal-smart-edit"));
+    // Keep the primary action visible even when the options need to scroll in a short dock.
+    let inner = rect.shrink(10.0);
+    let error = ui.data(|d| d.get_temp::<Option<String>>(key.with("error"))).flatten();
+    let mut header = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt("personal-smart-edit-header"));
+    let has_words = !app.transcript_cache.content(&app.session).words.is_empty();
+    let has_audio = !filmcraft_engine::essential_sound::targets(&app.session, &Value::Null).is_empty();
+    let needs_words = options.pauses || options.fillers || options.captions;
+    let reason = if (options.voice || options.loudness) && !has_audio {
+        Some("Select an audio clip before enabling voice enhancement or loudness.")
+    } else if needs_words && !has_words && !(speech && options.transcribe) {
+        Some("Transcribe or import the dialogue first. For silence only, use Fast Auto Cut below.")
+    } else if !needs_words && !options.voice && !options.loudness && !(speech && options.transcribe) {
+        Some("Choose at least one Smart Edit action.")
+    } else {
+        None
+    };
     let mut apply = false;
-    let has_words=!app.transcript_cache.content(&app.session).words.is_empty();
-    let has_audio=!filmcraft_engine::essential_sound::targets(&app.session,&Value::Null).is_empty();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
+    header.horizontal_wrapped(|ui| {
         ui.heading("Smart Edit");
+        let resp = ui.add_enabled(reason.is_none(), egui::Button::new("Apply Smart Edit"));
+        app.auto.add("text.smartEdit.apply", resp.rect, "Apply Smart Edit");
+        apply = resp.clicked();
+    });
+    if let Some(message) = reason.or(error.as_deref()) {
+        header.label(message);
+    }
+    let body_top = (header.min_rect().bottom() + 6.0).min(inner.bottom());
+    let body = Rect::from_min_max(egui::pos2(inner.left(), body_top), inner.max);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("personal-smart-edit"));
+    child.set_clip_rect(ui.clip_rect().intersect(body));
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
         if ui.button("Compare takes").clicked(){ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-takes-open"),true));}
         let fast=ui.button("Fast Auto Cut — no transcription");
         app.auto.add("text.fastAutoCut.open",fast.rect,"Fast Auto Cut");
@@ -1015,19 +1040,6 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.checkbox(&mut options.loudness, "Auto-match dialogue loudness");
         ui.add_space(8.0);
         ui.label("Original media is unchanged. One Undo reverses the whole edit.");
-        let needs_words=options.pauses||options.fillers||options.captions;
-        let reason=if (options.voice||options.loudness)&&!has_audio {
-            Some("Select an audio clip before enabling voice enhancement or loudness.")
-        } else if needs_words&&!has_words&&!(speech&&options.transcribe) {
-            Some("Transcribe or import the dialogue first. For silence only, use Fast Auto Cut above.")
-        } else if !needs_words&&!options.voice&&!options.loudness&&!(speech&&options.transcribe) {
-            Some("Choose at least one Smart Edit action.")
-        } else {None};
-        if let Some(reason)=reason {ui.label(reason);}
-        let resp = ui.add_enabled(reason.is_none(),egui::Button::new("Apply Smart Edit"));
-        app.auto.add("text.smartEdit.apply", resp.rect, "Apply Smart Edit");
-        apply = resp.clicked();
-        if let Some(error)=ui.data(|d|d.get_temp::<Option<String>>(key.with("error"))).flatten() {ui.label(error);}
     });
     ui.data_mut(|d| d.insert_temp(key, options.clone()));
     if apply {

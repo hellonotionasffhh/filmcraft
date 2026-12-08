@@ -29,7 +29,8 @@ fn smart_edit_button_starts_cached_dialogue_analysis_without_an_invalid_paramete
     d.ok("ui.click",json!({"id":"text.smartEdit.apply"}));
     d.frames(3);
     let jobs=d.ok("engine.execute",json!({"command":"jobs.list","params":{}}));
-    assert!(jobs.as_array().unwrap().iter().any(|job|job["label"]=="Smart Edit"),"{jobs}");
+    assert!(jobs.as_array().unwrap().iter().any(|job|job["label"]=="Smart Edit"),
+        "jobs: {jobs}; visible text: {:?}", painted_texts(&d.harness).iter().map(|s|s.galley.text()).collect::<Vec<_>>());
     assert!(!painted_texts(&d.harness).iter().any(|s|s.galley.text().contains("invalid parameters")));
 }
 
