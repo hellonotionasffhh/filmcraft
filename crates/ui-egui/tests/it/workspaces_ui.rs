@@ -494,8 +494,16 @@ fn timeline_expand_keeps_the_preview_and_tools_right_and_restores_each_workspace
         let project = d.element("panel.Project").expect("utility tabs keep Project visible");
         assert!(timeline[0] + timeline[2] <= program[0] + 1.0, "{name}: preview is right of the timeline");
         assert!(timeline[0] + timeline[2] <= project[0] + 1.0, "{name}: utility panel is right of the timeline");
-        assert!((timeline[1] - program[1]).abs() <= 1.0, "{name}: timeline starts beside the preview");
-        assert!((timeline[1] + timeline[3] - project[1] - project[3]).abs() <= 1.0, "{name}: timeline reaches the bottom");
+        // Panel body bounds omit their headers. Check that the timeline spans both rows of
+        // the right-hand stack without assuming the panels have identical header insets.
+        let timeline_bottom = timeline[1] + timeline[3];
+        let midpoint = |panel: [f32; 4]| panel[1] + panel[3] / 2.0;
+        for panel in [program, project] {
+            assert!(
+                timeline[1] < midpoint(panel) && timeline_bottom > midpoint(panel) && timeline[3] > panel[3],
+                "{name}: expanded timeline spans both preview and tools rows (timeline {timeline:?}, preview {program:?}, tools {project:?})"
+            );
+        }
         assert!(project[1] >= program[1] + program[3] - 1.0, "{name}: utility panel is below the preview");
         assert!(d.shows(PanelKind::Effects) && d.shows(PanelKind::MediaBrowser));
 

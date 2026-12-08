@@ -13,7 +13,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: personal-windows-followon-${{ github.ref }}
+  group: personal-windows-checked-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   hold:
@@ -186,7 +186,7 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
         shell: pwsh
         env:
-          FILMCRAFT_VERSION: 0.21.1-personal-sprint2
+          FILMCRAFT_VERSION: 0.21.1-personal-sprint3
         run: |
           ./packaging/windows/package.ps1 -Arch x64 -SkipBuild -PortableOnly
           $zip = @(Get-ChildItem dist/release/*-windows-x64-portable.zip -File)
@@ -212,22 +212,8 @@ jobs:
           Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $unpacked
           $app = @(Get-ChildItem -LiteralPath $unpacked -Directory)
           if ($app.Count -ne 1) { throw 'Expected one root folder in the portable ZIP' }
-          $exe = Join-Path $app[0].FullName 'filmcraft.exe'
-          $version = Start-Process -FilePath $exe -ArgumentList '--version' -WorkingDirectory $app[0].FullName -Wait -PassThru
-          if ($version.ExitCode -ne 0) { throw "Packaged editor failed to start: $($version.ExitCode)" }
-          $smokeData = Join-Path $env:RUNNER_TEMP 'filmcraft-packaged-desktop-check'
-          $launch = Start-Process -FilePath $exe -ArgumentList @('--empty', '--no-recover', '--graphics', 'software', '--data-dir', ('"' + $smokeData + '"')) -WorkingDirectory $app[0].FullName -PassThru
-          try {
-            $deadline = [DateTime]::UtcNow.AddSeconds(30)
-            do {
-              Start-Sleep -Milliseconds 250
-              $launch.Refresh()
-              if ($launch.HasExited) { throw "Packaged editor exited before opening: $($launch.ExitCode)" }
-            } while (($launch.MainWindowHandle -eq 0) -and ([DateTime]::UtcNow -lt $deadline))
-            if ($launch.MainWindowHandle -eq 0) { throw 'Packaged editor did not open a desktop window' }
-          } finally {
-            if (!$launch.HasExited) { Stop-Process -Id $launch.Id -Force }
-          }
+          python packaging/windows/desktop-smoke.py "$($app[0].FullName)"
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged desktop smoke test failed' }
           $threeBundle = Join-Path $app[0].FullName 'Three Stem Engine'
           python packaging/windows/three-stems/smoke.py "$threeBundle"
           if ($LASTEXITCODE -ne 0) { throw 'Three-stem smoke test failed in the actual portable ZIP' }
