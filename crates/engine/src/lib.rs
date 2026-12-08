@@ -19,6 +19,7 @@ pub mod commands;
 pub mod demo;
 pub mod doc_path;
 pub mod essential_sound;
+mod loudness_jobs;
 pub mod export_tools;
 pub mod graphic_templates;
 pub mod graphics;
@@ -581,6 +582,9 @@ pub struct Session {
     /// Scene Edit Detection jobs whose results are applied when they finish.
     pub scene_jobs: Vec<scene_detect::PendingScene>,
     pub speech_jobs: Vec<transcript::PendingSpeech>,
+    loudness_job: Option<loudness_jobs::Pending>,
+    /// Per-sample progress in the detached loudness/Smart Edit worker session only.
+    loudness_progress: Option<Arc<filmcraft_export::Progress>>,
     pub stem_jobs: Vec<stems::PendingStem>,
     pub silence_job: Option<transcript::PendingSilence>,
     pub silence_review: Option<transcript::SilenceReview>,
@@ -698,6 +702,8 @@ impl Session {
             mask_jobs: Vec::new(),
             scene_jobs: Vec::new(),
             speech_jobs: Vec::new(),
+            loudness_job: None,
+            loudness_progress: None,
             stem_jobs: Vec::new(),
             silence_job: None,
             silence_review: None,
@@ -803,6 +809,7 @@ impl Session {
         masks::poll(self);
         scene_detect::poll(self);
         transcript::poll(self);
+        loudness_jobs::poll(self);
         stems::poll(self);
         export_tools::pump_queue(self, false);
         panels::log_jobs(self);

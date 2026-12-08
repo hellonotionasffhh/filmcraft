@@ -500,3 +500,105 @@ fn perf_full_dialogue_chain_realtime_factor() {
     assert!(rms(&out[0]) > 0.0);
     println!("full Dialogue chain (9 effects), 60 s stereo 48 kHz: {el:.2} s → {:.1}× realtime", secs_len / el);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_loudness_test_job(s: &mut Session, id: u64) -> std::result::Result<String, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        crate::loudness_jobs::poll(s);
+        let job = s.jobs.iter().find(|j| j.id == id).unwrap();
+        if job.progress.finished.load(std::sync::atomic::Ordering::Acquire) {
+            return crate::transcript::speech_lock(&job.result)
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .map(|_| job.label.clone())
+                .map_err(ToString::to_string);
+        }
+        assert!(std::time::Instant::now() < deadline, "background loudness test timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn background_loudness_is_atomic_undoable_and_cancelable() {
+    let (mut s, c) = session_with(&[(speech(2.0, 0.20, |_| true), 0.0)]);
+    let c = c[0];
+    s.execute("essentialSound.setType", json!({"clips": [c.0], "type": "dialogue"})).unwrap();
+    let params = json!({"clips":[c.0],"target": -23.0});
+    let before = s.project.clone();
+    let id = s.execute("essentialSound.autoMatchBackground", params.clone()).unwrap()["job"].as_u64().unwrap();
+    assert!(Arc::ptr_eq(&before, &s.project), "no live edits before the worker is polled");
+    finish_loudness_test_job(&mut s, id).unwrap();
+    assert_eq!(item(&s,c).essential.unwrap().loudness.target_lufs, Some(-23.0));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.project));
+    let id = s.execute("essentialSound.autoMatchBackground", params).unwrap()["job"].as_u64().unwrap();
+    s.execute("jobs.cancel", json!({"job":id})).unwrap();
+    assert!(finish_loudness_test_job(&mut s,id).unwrap_err().contains("Cancelled"));
+    assert!(Arc::ptr_eq(&before, &s.project), "cancelling never commits analysis");
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn background_loudness_does_not_overwrite_a_new_timeline_edit() {
+    let (mut s, c) = session_with(&[(speech(2.0, 0.20, |_| true), 0.0)]);
+    let c = c[0];
+    s.execute("essentialSound.setType", json!({"clips":[c.0],"type":"dialogue"})).unwrap();
+    let id = s.execute("essentialSound.autoMatchBackground", json!({"clips":[c.0],"target":-23.0})).unwrap()["job"].as_u64().unwrap();
+    s.execute("essentialSound.setType", json!({"clips":[c.0],"type":"music"})).unwrap();
+    let newer = s.project.clone();
+    assert!(finish_loudness_test_job(&mut s,id).unwrap_err().contains("Timeline changed"));
+    assert!(Arc::ptr_eq(&newer, &s.project));
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn background_loudness_smart_edit_keeps_cached_transcript_with_one_undo() {
+    let (mut s, c) = session_with(&[(speech(2.0, 0.20, |_| true), 0.0)]);
+    let c = c[0];
+    s.state.selection = vec![c];
+    let before = s.project.clone();
+    let id = s.execute("transcript.smartEditBackground", json!({
+        "pauses":false,"fillers":false,"captions":false,"voice":true,"loudness":true
+    })).unwrap()["job"].as_u64().unwrap();
+    assert!(Arc::ptr_eq(&before, &s.project));
+    finish_loudness_test_job(&mut s,id).unwrap();
+    assert!(item(&s,c).essential.unwrap().loudness.enabled);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.project), "enhancement and matching share one undo");
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn background_loudness_smart_edit_applies_transcription_and_audio_once() {
+    let (mut s, clips) = session_with(&[(speech(2.0, 0.23, |_| true), 0.0)]);
+    let clip = clips[0];
+    let media = item(&s, clip).item;
+    let mut transcription = filmcraft_project::Transcript { language: "en".into(), ..Default::default() };
+    transcription.words.push(filmcraft_project::Word::new("Hello", Tick::from_seconds_f64(0.2), Tick::from_seconds_f64(0.6)));
+    s.transcriber = Some(Arc::new(filmcraft_speech::FixedTranscriber { transcript: transcription, id: "test".into() }));
+    s.state.selection = vec![clip];
+    let before = s.project.clone();
+    s.execute("transcript.generateBackground", json!({"sequence": true, "onlyMissing": true, "smartEdit": {
+        "transcribe":true,"pauses":false,"fillers":false,"captions":false,"voice":true,"loudness":true
+    }})).unwrap();
+    // Navigation/selection is not an edit: the worker must use the original selection.
+    s.state.selection.clear();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let id = loop {
+        crate::transcript::poll(&mut s);
+        if let Some(job) = s.jobs.iter().find(|job| job.label == "Smart Edit") {
+            break job.id;
+        }
+        assert!(std::time::Instant::now()<deadline, "Smart Edit worker never started");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(Arc::ptr_eq(&before, &s.project), "generated transcript stays staged with audio edits");
+    finish_loudness_test_job(&mut s, id).unwrap();
+    assert!(!s.project.transcripts[&media].words.is_empty());
+    assert!(item(&s,clip).essential.unwrap().loudness.enabled);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.project));
+}

@@ -268,12 +268,18 @@ fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
 /// the way BS.1770 and ffmpeg's `ebur128` measure a mono programme. Metering the dual-mono pair the
 /// clip plays would read 3 LU louder than the file and match it 3 dB too quietly (#296).
 pub fn clip_loudness(item: &TrackItem, sr: u32, sources: &dyn SourceProvider) -> Option<f64> {
+    meter_clip(item, sr, sources, None)
+}
+
+fn meter_clip(item: &TrackItem, sr: u32, sources: &dyn SourceProvider, progress: Option<&filmcraft_export::Progress>) -> Option<f64> {
+    use std::sync::atomic::Ordering;
     let a0 = item.start.to_units_floor(sr as i64);
     let a1 = item.end().to_units_floor(sr as i64);
     let mono = filmcraft_render::audio::clip_is_mono(item, sources)?;
     let mut meter = LoudnessMeter::new(sr as f64, if mono { 1 } else { 2 });
     let mut pos = a0;
     while pos < a1 {
+        if progress.is_some_and(|p| p.cancel.load(Ordering::Relaxed)) { return None; }
         let n = (a1 - pos).min(sr as i64) as usize;
         let [l, r] = filmcraft_render::audio::clip_signal(item, pos, n, sr, sources)?;
         if mono {
@@ -283,6 +289,7 @@ pub fn clip_loudness(item: &TrackItem, sr: u32, sources: &dyn SourceProvider) ->
             meter.process(&[&l, &r]);
         }
         pos += n as i64;
+        if progress.is_some_and(|p| !crate::loudness_jobs::count_sample_block(p, n)) { return None; }
     }
     Some(meter.integrated()).filter(|v| v.is_finite())
 }
@@ -297,7 +304,11 @@ fn match_reference(s:&mut Session,p:&Value)->Result<Value>{
     let it=seq.audio_tracks.iter().flat_map(|t|&t.items).find(|i|i.id==reference).ok_or_else(||bad(cmd,"Reference must be an audio clip in this sequence"))?;
     let sr=seq.settings.sample_rate.max(1);
     let provider=s.media.provider(s.project.clone(),s.services.clone());
-    let lufs=clip_loudness(it,sr,&provider).ok_or_else(||bad(cmd,"Reference is silent or unavailable"))?;
+    let progress = s.loudness_progress.as_deref();
+    if let Some(progress) = progress {
+        crate::loudness_jobs::stage(progress, "Measuring reference loudness");
+    }
+    let lufs = meter_clip(it, sr, &provider, progress).ok_or_else(|| bad(cmd, "Reference is silent or unavailable"))?;
     let clip_ids=ids.iter().map(|id|id.0).collect::<Vec<_>>();
     s.edit_group("Match Reference Loudness",|s|{
         let untyped:Vec<_>=ids.iter().filter(|id|s.active_sequence().and_then(|q|q.find_item(**id)).is_some_and(|(_,i)|i.essential.is_none())).map(|id|id.0).collect();
@@ -316,13 +327,22 @@ fn auto_match(s: &mut Session, p: &Value) -> Result<Value> {
     // measure first (read-only), then write every match in one undo step
     let mut matches: Vec<(ClipId, f64, f64, f64)> = Vec::new(); // clip, measured (without match gain), target, new match gain
     let mut report = Vec::new();
+    let progress = s.loudness_progress.as_deref();
+    let mut count = 0;
     for it in seq.audio_tracks.iter().flat_map(|t| t.items.iter()).filter(|i| clips.contains(&i.id)) {
+        count += 1;
+        if let Some(progress) = progress {
+            if progress.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(bad(cmd, "Cancelled; nothing changed"));
+            }
+            crate::loudness_jobs::stage(progress, &format!("Measuring clip {count} of {}", clips.len()));
+        }
         let Some(st) = it.essential.as_ref() else {
             report.push(json!({"clip": it.id.0, "skipped": "no audio type"}));
             continue;
         };
         let target = target_p.unwrap_or_else(|| s.prefs.audio.loudness_target(st.kind)).clamp(-60.0, 0.0);
-        let Some(l) = clip_loudness(it, sr, &provider) else {
+        let Some(l) = meter_clip(it, sr, &provider, progress) else {
             report.push(json!({"clip": it.id.0, "skipped": "silent"}));
             continue;
         };
@@ -332,6 +352,9 @@ fn auto_match(s: &mut Session, p: &Value) -> Result<Value> {
         let gain = filmcraft_audio_dsp::normalize_gain_db(measured, target);
         matches.push((it.id, measured, target, gain));
         report.push(json!({"clip": it.id.0, "measuredLufs": measured, "targetLufs": target, "gainDb": gain}));
+    }
+    if progress.is_some_and(|p| p.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(bad(cmd, "Cancelled; nothing changed"));
     }
     if matches.is_empty() {
         return Err(bad(cmd, "no clips with an audio type and audible audio in the selection"));
@@ -466,6 +489,22 @@ fn generate_ducking(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"clips": report}))
 }
 
+fn auto_match_background(s: &mut Session, p: &Value) -> Result<Value> {
+    if targets(s, p).is_empty() {
+        return Err(bad("essentialSound.autoMatch", "select one or more audio clips"));
+    }
+    crate::loudness_jobs::submit(s, p.clone(), crate::loudness_jobs::Operation::AutoMatch, None)
+}
+
+fn match_reference_background(s: &mut Session, p: &Value) -> Result<Value> {
+    let command = "essentialSound.matchReference";
+    let reference = p["reference"].as_u64().map(ClipId).ok_or_else(|| bad(command, "Choose a reference audio clip"))?;
+    if !targets(s, p).into_iter().any(|id| id != reference) {
+        return Err(bad(command, "Select target audio other than the reference"));
+    }
+    crate::loudness_jobs::submit(s, p.clone(), crate::loudness_jobs::Operation::MatchReference, None)
+}
+
 fn spec(id: &'static str, label: &'static str, params: &'static str, enabled: Enabled, run: Run, journal: bool) -> CommandSpec {
     CommandSpec { id, label, menu: &[], shortcut: None, params, enabled, run, journal, named: crate::commands::NamedKeys::NONE }
 }
@@ -495,6 +534,8 @@ pub fn commands() -> Vec<CommandSpec> {
         spec("essentialSound.deletePreset", "Delete Sound Preset", r#"{"name":str,"type":"dialogue|music|sfx|ambience"?}"#, always, delete_preset, true),
         spec("essentialSound.matchReference","Match Reference Loudness",r#"{"reference":id,"clips":[id]?}"#,has_seq,match_reference,true),
         spec("essentialSound.autoMatch", "Auto-Match Loudness", r#"{"clips":[id]?,"target":lufs?}"#, has_seq, auto_match, true),
+        spec("essentialSound.autoMatchBackground", "Auto-Match Loudness in Background", r#"{"clips":[id]?,"target":lufs?}"#, has_seq, auto_match_background, false),
+        spec("essentialSound.matchReferenceBackground", "Match Reference Loudness in Background", r#"{"reference":id,"clips":[id]?}"#, has_seq, match_reference_background, false),
         spec("essentialSound.generateDucking", "Generate Ducking Keyframes", r#"{"clips":[id]?}"#, has_seq, generate_ducking, true),
     ]
 }

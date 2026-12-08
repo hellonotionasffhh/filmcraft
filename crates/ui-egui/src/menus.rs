@@ -899,6 +899,7 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
                 if let Some(model) = model { params["model"] = model; }
                 "transcript.generateBackground"
             }
+            "transcript.smartEdit" => "transcript.smartEditBackground",
             _ => id,
         }
     } else { id };

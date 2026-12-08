@@ -915,7 +915,7 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         if speech && options.transcribe {
             run(app,ui,vec![("transcript.generateBackground".into(),json!({"sequence":true,"onlyMissing":true,"language":"en","diarize":false,"threads":speech_threads(ui),"smartEdit":p}))]);
         } else {
-            run(app, ui, vec![("transcript.smartEdit".into(), p)]);
+            run(app, ui, vec![("transcript.smartEditBackground".into(), p)]);
         }
     }
 }

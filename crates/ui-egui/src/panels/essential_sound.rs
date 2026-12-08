@@ -138,7 +138,7 @@ pub fn reference_window(app:&mut FilmcraftApp,ctx:&egui::Context){
         apply=ui.add_enabled(reference!=0&&!targets.is_empty(),egui::Button::new("Measure and match")).clicked();
     });
     if apply{
-        match app.session.execute("essentialSound.matchReference",json!({"reference":reference,"clips":targets.iter().map(|i|i.0).collect::<Vec<_>>()})){
+        match app.session.execute("essentialSound.matchReferenceBackground",json!({"reference":reference,"clips":targets.iter().map(|i|i.0).collect::<Vec<_>>()})){
             Ok(_)=>open=false,Err(e)=>app.ui.status=e.to_string(),
         }
     }
@@ -378,7 +378,7 @@ fn loudness(ui: &mut egui::Ui, cx: &mut Ctx, st: &EssentialSound, items: &[Track
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
     let br = Rect::from_min_size(r.min + vec2(0.0, 2.0), vec2(104.0, 24.0));
     if button(ui, cx, br, tl!("Auto-Match"), "essentialSound.autoMatch") {
-        cx.run("essentialSound.autoMatch", json!({}));
+        cx.run("essentialSound.autoMatchBackground", json!({}));
     }
     let text = match (st.loudness.measured_lufs, st.loudness.target_lufs) {
         (Some(m), Some(tg)) => format!("{m:.1} → {tg:.1} LUFS ({:+.1} dB)", st.loudness.gain_db),

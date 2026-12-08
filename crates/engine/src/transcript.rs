@@ -155,6 +155,8 @@ pub struct PendingSpeech {
     snapshot: Arc<Project>,
     output: Arc<std::sync::Mutex<Option<Vec<(ItemId, Transcript)>>>>,
     smart_edit: Option<Value>,
+    original_selection: Vec<ClipId>,
+    sequence: Option<ItemId>,
 }
 pub(crate) fn speech_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -296,7 +298,7 @@ fn apply_silence(s:&mut Session,p:&Value)->Result<Value>{
 }
 fn speech_busy(s: &Session) -> bool {
     use std::sync::atomic::Ordering;
-    !s.stem_jobs.is_empty() || s.silence_job.is_some() || !s.speech_jobs.is_empty() || s.jobs.iter().any(|j| j.label.starts_with("Downloading Whisper")
+    !s.stem_jobs.is_empty() || s.silence_job.is_some() || s.loudness_job.is_some() || !s.speech_jobs.is_empty() || s.jobs.iter().any(|j| j.label.starts_with("Downloading Whisper")
         && !j.progress.finished.load(Ordering::Acquire))
 }
 /// GUI path: native worker, bounded parallelism, chunked decode, real recognizer progress, cancel.
@@ -313,7 +315,7 @@ fn generate_background(s: &mut Session, p: &Value) -> Result<Value> {
     } else { targets(s,p) };
     if bool_p(p,"onlyMissing").unwrap_or(true) { items.retain(|i| !s.project.transcripts.contains_key(i)); }
     if items.is_empty() {
-        return if let Some(args) = smart { smart_edit(s,&args) }
+        return if let Some(args) = smart { smart_edit_background(s,&args) }
             else { Err(EngineError::Other("No untranscribed audio media in this sequence".into())) };
     }
     let model = str_p(p,"model").unwrap_or(&s.prefs.media_analysis.whisper_model).to_string();
@@ -396,7 +398,8 @@ fn generate_background(s: &mut Session, p: &Value) -> Result<Value> {
     let run = crate::export_tools::guard_job(job.progress.clone(),job.result.clone(),run);
     std::thread::Builder::new().name("filmcraft-speech".into()).spawn(run).map_err(|e|EngineError::Other(e.to_string()))?;
     s.speech_jobs.push(PendingSpeech { job:id,epoch:s.document_epoch,revision:s.revision,
-        snapshot:s.project.clone(),output,smart_edit:smart });
+        snapshot:s.project.clone(),output,smart_edit:smart,
+        original_selection:s.state.selection.clone(),sequence:s.state.active_sequence });
     s.jobs.push(job);
     Ok(json!({"job":id}))
 }
@@ -441,20 +444,33 @@ pub fn poll(s: &mut Session) {
             record_unapplied(reason.into()); s.toast(reason); continue;
         }
         let all=done.len()==total;
+        let had_smart_edit = pending.smart_edit.is_some();
+        if unchanged && all && pending.sequence == s.state.active_sequence
+            && let Some(mut params) = pending.smart_edit
+        {
+            if !params.is_object() {
+                params = json!({});
+            }
+            params["transcribe"] = json!(false);
+            let operation = crate::loudness_jobs::Operation::SmartEdit { transcripts: done };
+            if let Err(error) = crate::loudness_jobs::submit(s, params, operation, Some(pending.original_selection)) {
+                record_unapplied(error.to_string());
+                s.error_toast("transcript.smartEdit", error.to_string());
+            }
+            continue;
+        }
         if let Err(e)=s.edit("Transcribe",move |pr,_| {
             for (id,t) in done {pr.transcripts.insert(id,Arc::new(t));} Ok(())
         }) {
             record_unapplied(e.to_string()); s.error_toast("transcript.generateBackground",e.to_string()); continue;
         }
-        if let Some(mut p)=pending.smart_edit {
-            if unchanged && all {
-                p["transcribe"]=json!(false);
-                if let Err(e)=s.execute("transcript.smartEdit",p) {s.error_toast("transcript.smartEdit",e.to_string());}
-            } else {s.toast("Transcript ready. Timeline changed during analysis; review and apply Smart Edit again.");}
+        if had_smart_edit {
+            s.toast("Transcript ready. Timeline changed during analysis; review and apply Smart Edit again.");
         } else {s.toast("Transcription ready");}
     }
 }
 fn download_background(s:&mut Session,p:&Value)->Result<Value> {
+    #[cfg(feature="speech-download")]
     use std::sync::atomic::Ordering;
     if speech_busy(s) {return Err(EngineError::Other("A speech task is already running".into()));}
     let model=str_p(p,"model").unwrap_or(&s.prefs.media_analysis.whisper_model).to_string();
@@ -859,6 +875,12 @@ fn create_captions(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A deliberately conservative rough-cut pipeline. Every successful action is grouped
 /// into one undo entry, and an error rolls the entire project edit back.
+fn smart_edit_background(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut params = if p.is_object() { p.clone() } else { json!({}) };
+    params["transcribe"] = json!(false);
+    crate::loudness_jobs::submit(s, params, crate::loudness_jobs::Operation::SmartEdit { transcripts: vec![] }, None)
+}
+
 fn smart_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let transcribe = bool_p(p, "transcribe").unwrap_or(true);
     let pauses = bool_p(p, "pauses").unwrap_or(true);
@@ -982,6 +1004,9 @@ pub fn commands() -> Vec<CommandSpec> {
         spec("transcript.smartEdit", "Smart Edit", &["Sequence", "Transcript"],
             r#"{"transcribe":bool?,"pauses":bool?,"fillers":bool?,"captions":bool?,"voice":bool?,"loudness":bool?,"minSeconds":f?,"keepSeconds":f?,"model":str?}"#,
             has_seq, smart_edit, true),
+        spec("transcript.smartEditBackground", "Apply Smart Edit in Background", &[],
+            r#"{"pauses":bool?,"fillers":bool?,"captions":bool?,"voice":bool?,"loudness":bool?,"minSeconds":f?,"keepSeconds":f?}"#,
+            has_seq, smart_edit_background, false),
         spec("transcript.delete", "Delete Transcript", &["Sequence", "Transcript"], r#"{"items":[id]?}"#, has_transcripts, delete, true),
         spec("transcript.inspect", "Inspect Transcript", &[], r#"{"paragraphGapSeconds":f?}"#, always, inspect, false),
         spec("transcript.search", "Search Transcript", &[], r#"{"query":str}"#, always, search, false),
