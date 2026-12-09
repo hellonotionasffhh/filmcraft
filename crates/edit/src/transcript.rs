@@ -564,6 +564,40 @@ fn take_distance(a:&[String],b:&[String])->usize {
     }
     prev[b.len()]
 }
+/// Do not let a shared grammatical frame make two different subjects look like retakes.
+fn take_content_word(word: &str) -> bool {
+    word.chars().count() >= 3 && !matches!(word,
+        "the" | "and" | "for" | "that" | "this" | "with" | "from" | "into" | "your" | "you" |
+        "our" | "their" | "his" | "her" | "its" | "not" | "but" | "are" | "was" | "were" |
+        "been" | "being" | "will" | "would" | "can" | "could" | "should" | "have" | "has" |
+        "had" | "going" | "then" | "now" | "here" | "there" | "some" | "just" |
+        "about" | "what" | "how" | "when" | "where" | "why" | "we're" | "it's" | "i'm" |
+        "let's" | "we'll" | "they're" | "okay" | "yeah" | "yes" | "right" | "alright" |
+        "sure" | "sorry" | "thank" | "thanks" | "hello" | "hey")
+}
+
+fn take_match(a: &[String], b: &[String]) -> Option<usize> {
+    if a == b {
+        // A repeated acknowledgment (including one with an ASR filler stripped) is not
+        // enough evidence of a retake. Keep it available as a singleton in the rough cut.
+        return (a.len() >= 2 && a.iter().any(|word| take_content_word(word))).then_some(0);
+    }
+    let n = a.len().max(b.len());
+    let limit = n / 4;
+    if n < 4 || a.len().abs_diff(b.len()) > limit { return None; }
+    let distance = take_distance(a, b);
+    if distance > limit { return None; }
+
+    // Repeated grammatical words don't count as two anchors. Exact short lines still work;
+    // fuzzy lines need two shared distinct content anchors and mostly the same vocabulary.
+    use std::collections::BTreeSet;
+    let a: BTreeSet<_> = a.iter().map(String::as_str).filter(|w| take_content_word(w)).collect();
+    let b: BTreeSet<_> = b.iter().map(String::as_str).filter(|w| take_content_word(w)).collect();
+    let shared = a.intersection(&b).count();
+    if shared < 2 || shared * 3 < a.len().max(b.len()) * 2 { return None; }
+    Some(distance)
+}
+
 /// Conservative fuzzy matching: exact for very short phrases, small substitutions otherwise.
 /// The first recording supplies the order; unrecognized phrases stay explicitly separate.
 pub fn group_takes(sources:&[(ItemId,Arc<Transcript>)]) -> Vec<Vec<TakeSentence>> {
@@ -577,16 +611,10 @@ pub fn group_takes(sources:&[(ItemId,Arc<Transcript>)]) -> Vec<Vec<TakeSentence>
             // adjacent retry in the same recording.
             for (i,g) in groups.iter().enumerate().skip(cursor.saturating_sub(1)) {
                 let adjacent_retry=i+1==cursor&&g.last().is_some_and(|prev| {
-                    prev.item==*item&&sentence.start>=prev.end&&sentence.start-prev.end<=Tick::from_seconds_f64(3.0)
+                    prev.item==*item&&sentence.start>=prev.end
                 });
                 if i<cursor&&!adjacent_retry {continue;}
-                let a=&g[0].tokens;
-                let b=&sentence.tokens;
-                let n=a.len().max(b.len());
-                let limit=if n<4 {0} else {n/4};
-                if a.len().abs_diff(b.len())>limit {continue;}
-                let d=take_distance(a,b);
-                if d>limit {continue;}
+                let Some(d) = take_match(&g[0].tokens, &sentence.tokens) else { continue };
                 // Prefer the expected next sentence if two reference sentences tie.
                 let score=(d,usize::from(adjacent_retry),i.abs_diff(cursor));
                 if best.as_ref().is_none_or(|(_,old)| score<*old) {best=Some((i,score));}
@@ -637,6 +665,43 @@ mod personal_take_tests {
         assert_eq!(groups[1].len(),2);
         assert_eq!(groups[2].len(),1);
     }
+    #[test]
+    fn boilerplate_without_shared_subject_is_not_a_matching_take() {
+        let shared = "Today we are going to";
+        let groups = group_takes(&[
+            (ItemId(1), transcript(&format!("{shared} bake a cake."))),
+            (ItemId(2), transcript(&format!("{shared} design a logo."))),
+            (ItemId(3), transcript("Search every mountain for birds.")),
+        ]);
+        assert_eq!(groups.len(), 3);
+        assert!(groups.iter().all(|group| group.len() == 1));
+    }
+
+    #[test]
+    fn adjacent_retake_after_a_long_reset_still_groups_without_a_cutaway() {
+        let mut recorded = transcript("Choose a strong bold typeface. Choose a strong bold typefaces.");
+        for word in &mut Arc::make_mut(&mut recorded).words[5..] {
+            let wait = Tick::from_seconds_f64(14.0);
+            word.start += wait;
+            word.end += wait;
+        }
+        let groups = group_takes(&[(ItemId(1), recorded)]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
+        assert!(groups[0][1].start - groups[0][0].end > Tick::from_seconds_f64(10.0));
+    }
+
+    #[test]
+    fn short_acknowledgments_are_not_retakes_but_meaningful_short_lines_are() {
+        let sample = "Okay. Yeah. Thank you. Good design.";
+        let groups = group_takes(&[
+            (ItemId(1), transcript(sample)), (ItemId(2), transcript(sample)),
+        ]);
+        assert_eq!(groups.iter().filter(|g| g.len() > 1).count(), 1);
+        assert_eq!(groups.iter().find(|g| g.len() > 1).unwrap()[0].text, "Good design.");
+        assert_eq!(groups.iter().filter(|g| g.len() == 1).count(), 6);
+    }
+
     #[test]
     fn short_unrelated_phrases_do_not_match() {
         let groups=group_takes(&[(ItemId(1),transcript("Good design.")),(ItemId(2),transcript("Bad design."))]);

@@ -573,6 +573,11 @@ pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) ->
     }
     let r = raster_layer(spec, m, cw, ch).map(Arc::new);
     let mut c = raster_cache().lock().unwrap_or_else(|e| e.into_inner());
+    // If another preview worker won the first draw, keep its shared raster identity.
+    if let Some(old) = c.get_mut(&key) {
+        old.0 = now.max(old.0);
+        return old.1.clone();
+    }
     if c.len() >= 96
         && let Some(k) = c.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| *k)
     {
@@ -781,10 +786,11 @@ fn draw_specs(specs: &[LayerSpec], m: &Affine, out: &mut Image) {
     }
 }
 
-/// All layers composed into one tight image (for the GPU plan): `(image, x, y)` in output pixels.
-pub fn render_graphic_tight(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Option<(Image, i32, i32)> {
-    let rasters: Vec<Arc<LayerRaster>> =
-        item_layer_specs(item, mt, canvas).iter().filter_map(|(_, spec)| raster_layer_cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h)).collect();
+fn graphic_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Vec<Arc<LayerRaster>> {
+    item_layer_specs(item, mt, canvas).iter().filter_map(|(_, spec)| raster_layer_cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h)).collect()
+}
+
+fn tight_image(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Image, i32, i32)> {
     let x0 = rasters.iter().map(|r| r.x).min()?.max(0);
     let y0 = rasters.iter().map(|r| r.y).min()?.max(0);
     let x1 = rasters.iter().map(|r| r.x + r.img.w as i32).max()?.min(w as i32);
@@ -793,10 +799,83 @@ pub fn render_graphic_tight(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &
         return None;
     }
     let mut img = Image::new((x1 - x0) as usize, (y1 - y0) as usize);
-    for r in &rasters {
+    for r in rasters {
         composite_raster(&mut img, r, -x0, -y0);
     }
     Some((img, x0, y0))
+}
+
+/// All layers composed into one tight image: `(image, x, y)` in output pixels.
+pub fn render_graphic_tight(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Option<(Image, i32, i32)> {
+    tight_image(&graphic_rasters(item, mt, canvas, m, w, h), w, h)
+}
+
+type GraphicPlanImage = (Arc<filmcraft_frame::VideoFrame>, i32, i32);
+
+struct GraphicPlanSlot {
+    // Weak handles keep each key address unique without keeping obsolete raster pixels alive.
+    _rasters: Vec<std::sync::Weak<LayerRaster>>,
+    frame: GraphicPlanImage,
+    bytes: usize,
+    touched: u64,
+}
+
+#[derive(Default)]
+struct GraphicPlanCache {
+    entries: HashMap<(usize, usize, Vec<usize>), GraphicPlanSlot>,
+    bytes: usize,
+    clock: u64,
+}
+
+fn graphic_plan_cache() -> &'static Mutex<GraphicPlanCache> {
+    static CACHE: OnceLock<Mutex<GraphicPlanCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Retain the same immutable GPU frame and upload identity whenever the evaluated graphic pixels
+/// match the cached rasters. Other layers, clip opacity, and the playhead can change normally.
+pub(crate) fn graphic_plan_frame(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, size: (usize, usize)) -> Option<GraphicPlanImage> {
+    const CACHE_BYTES: usize = 32 << 20;
+    const CACHE_LIMIT: usize = 72;
+    let (w, h) = size;
+    let rasters = graphic_rasters(item, mt, canvas, m, w, h);
+    let key = (w, h, rasters.iter().map(|r| Arc::as_ptr(r) as usize).collect::<Vec<_>>());
+    let cache = graphic_plan_cache();
+    {
+        let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
+        c.clock = c.clock.saturating_add(1);
+        let now = c.clock;
+        if let Some(old) = c.entries.get_mut(&key) {
+            old.touched = now;
+            return Some(old.frame.clone());
+        }
+    }
+    let (img, x, y) = tight_image(&rasters, w, h)?;
+    let bytes = img.px.len().saturating_mul(std::mem::size_of::<f32>());
+    let frame = (Arc::new(filmcraft_frame::VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px)), x, y);
+    if bytes > CACHE_BYTES / 4 {
+        return Some(frame);
+    }
+    let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
+    // Two workers may have drawn the first picture at once. Keep the first shared identity.
+    if let Some(old) = c.entries.get(&key) {
+        return Some(old.frame.clone());
+    }
+    while c.entries.len() >= CACHE_LIMIT || c.bytes.saturating_add(bytes) > CACHE_BYTES {
+        let Some(oldest) = c.entries.iter().min_by_key(|(_, old)| old.touched).map(|(k, _)| k.clone()) else { break };
+        if let Some(old) = c.entries.remove(&oldest) {
+            c.bytes = c.bytes.saturating_sub(old.bytes);
+        }
+    }
+    c.bytes = c.bytes.saturating_add(bytes);
+    let touched = c.clock;
+    c.entries.insert(key, GraphicPlanSlot {
+        _rasters: rasters.iter().map(Arc::downgrade).collect(),
+        frame: frame.clone(),
+        bytes,
+        touched,
+    });
+    Some(frame)
 }
 
 #[cfg(test)]

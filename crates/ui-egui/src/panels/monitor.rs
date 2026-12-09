@@ -82,13 +82,29 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     };
     // Draft decoding (opt-in): only while playing at 1/2 resolution or lower.
     let draft = crate::frames::draft_playback(playing, scale, app.session.prefs.playback.draft_decode);
-    let key = FrameKey { target, frame, size: size_key, revision: rev, draft };
+    let due_key = FrameKey { target, frame, size: size_key, revision: rev, draft };
     let project = app.session.project.clone();
+    let static_frame = if which == Which::Program && ref_area.is_none() && !app.session.previews.has_video_previews() {
+        match target {
+            Target::Sequence(id) | Target::SequencePlan(id, _) | Target::SequenceLive(id) => {
+                project.sequence(id).and_then(|seq| filmcraft_render::static_title_frame(&project, seq, frame))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let key = FrameKey { frame: static_frame.unwrap_or(frame), draft: draft && static_frame.is_none(), ..due_key };
     let speed = if which == Which::Program { app.playback.speed } else { app.source_playback.clock.speed };
     // while playing, which way: frames on the other side of the playhead are not due yet
     let dir = playing.then(|| play_direction(speed));
-    if playing {
-        let preroll = which == Which::Program && app.playback.preroll.is_some();
+    let preroll = playing && which == Which::Program && app.playback.preroll.is_some();
+    if static_frame.is_some() {
+        app.frames.request(key, rate.tick_of(key.frame), scale, &project, 0);
+        if preroll {
+            app.playback.preroll_ready = app.frames.is_ready(&key);
+        }
+    } else if playing {
         app.frames.schedule_playback(key, rate, scale, &project, speed, preroll);
         if preroll {
             app.playback.preroll_ready = app.frames.preroll_ready(key, app.playback.speed, rate.frame_at(duration) - 1);
@@ -128,7 +144,9 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     };
     let exact = on_screen == Some(key);
     if which == Which::Program {
-        app.program_shown = on_screen;
+        // The texture represents the due frame exactly even when it was generated once for
+        // this entire title span. Keep the actual playhead frame for UI reports and controls.
+        app.program_shown = if exact { Some(due_key) } else { on_screen };
     }
     if !playing && !exact {
         app.monitor_inexact = true;

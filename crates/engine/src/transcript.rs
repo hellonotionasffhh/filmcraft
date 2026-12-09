@@ -883,17 +883,22 @@ fn assemble_takes(s:&mut Session,p:&Value)->Result<Value> {
     let cmd="transcript.assembleTakes";
     if u64_p(p,"revision")!=Some(s.revision) {return Err(bad(cmd,"Project changed; refresh take comparison"));}
     let groups=take_groups(s);
+    let review_all=bool_p(p,"reviewAll").unwrap_or(false);
+    if review_all && !groups.iter().any(|group| group.len() > 1) {
+        return Err(bad(cmd, "No matching retakes found. Single takes are available in the rough cut."));
+    }
     let selected=p.get("choices").and_then(Value::as_array).ok_or_else(||bad(cmd,"Choose takes first"))?;
     if selected.len()!=groups.len() || selected.is_empty() {return Err(bad(cmd,"Take list changed; refresh comparison"));}
-    let review_all=bool_p(p,"reviewAll").unwrap_or(false);
     let mut chosen=Vec::new();
     for (g,choice) in groups.iter().zip(selected) {
-        if choice.is_null(){continue;}
+        if choice.is_null() || (review_all && g.len() < 2) { continue; }
         let i=choice.as_u64().and_then(|n|usize::try_from(n).ok()).ok_or_else(||bad(cmd,"Invalid take index"))?;
         let take=g.get(i).ok_or_else(||bad(cmd,"Invalid take index"))?;
         chosen.push(if review_all {g.clone()} else {vec![take.clone()]});
     }
-    if chosen.is_empty(){return Err(bad(cmd,"No takes selected"));}
+    if chosen.is_empty(){
+        return Err(bad(cmd, if review_all {"No matching retake groups selected"} else {"No takes selected"}));
+    }
     let settings=s.active_sequence().ok_or(EngineError::NoSequence)?.settings.clone();
     let rate=settings.frame_rate;
     let label=if review_all {"Build Take Comparison"} else {"Assemble Smart Takes"};
@@ -908,7 +913,7 @@ fn assemble_takes(s:&mut Session,p:&Value)->Result<Value> {
         let mut at=Tick::ZERO;
         let mut placed=0;
         for (index,group) in chosen.iter().enumerate() {
-            if review_all && index>0 {at+=rate.snap_nearest(Tick::from_seconds_f64(12.0));}
+            if review_all && index>0 {at+=rate.snap_nearest(Tick::from_seconds_f64(5.0));}
             for take in group {
                 let (video,audio)=s.project.source_streams(take.item);
                 let mut start=rate.snap(take.start);

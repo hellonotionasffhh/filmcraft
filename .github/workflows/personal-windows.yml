@@ -226,7 +226,7 @@ jobs:
         run: |
           $buildArgs = @('--release','--locked','--target','x86_64-pc-windows-msvc','-p','filmcraft-ui-egui','--test','sprint_ui')
           $failed = @()
-          foreach ($module in 'selected_text_layers_share_style_in_the_properties_panel','copying_style_in_properties_pastes_to_selected_layers_without_replacing_words','workspaces_ui::timeline_expan','status_bar_ui::','caption_review_regenerates_the_chosen_track_from_saved_words','properties_styles_only_the_selected_cues_at_different_times','crop_corner_changes_two_boundaries_once_and_preserves_the_other_edges','blank_canvas_marquee_selects_text_and_shape_before_a_clip_is_selected','reduced_program_preview_is_visible_and_disappears_at_full_quality','chrome_ui::','perf_ui::','timeline_trim_ui::','searching_graphic_fonts_keeps_the_popup_open','linked_edit_point_exposes_and_applies_j_and_l_cut','downward_video_drag_on_an_occupied_track','smart_edit_ui::','follow_scroll_is_optional_remembers','export_button_locks_and_cancels','queue_cancel_shows_cancelling') {
+          foreach ($module in 'selected_text_layers_share_style_in_the_properties_panel','copying_style_in_properties_pastes_to_selected_layers_without_replacing_words','workspaces_ui::timeline_expan','status_bar_ui::','caption_review_regenerates_the_chosen_track_from_saved_words','properties_styles_only_the_selected_cues_at_different_times','crop_corner_changes_two_boundaries_once_and_preserves_the_other_edges','blank_canvas_marquee_selects_text_and_shape_before_a_clip_is_selected','reduced_program_preview_is_visible_and_disappears_at_full_quality','chrome_ui::','perf_ui::','scrub_stream_ui::','timeline_trim_ui::','searching_graphic_fonts_keeps_the_popup_open','linked_edit_point_exposes_and_applies_j_and_l_cut','downward_video_drag_on_an_occupied_track','smart_edit_ui::','smart_take_comparison_hides_unrelated_singletons','follow_scroll_is_optional_remembers','export_button_locks_and_cancels','queue_cancel_shows_cancelling') {
             cargo test @buildArgs -- $module --test-threads=2 | Tee-Object -Variable testOutput
             if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^running [1-9][0-9]* tests?')) { $failed += $module }
           }
@@ -238,10 +238,14 @@ jobs:
           RUST_MIN_STACK: '16777216'
         run: |
           $buildArgs = @('--release','--locked','--target','x86_64-pc-windows-msvc','-p','filmcraft-engine','--lib')
-          foreach ($filter in 'background_loudness','premiere_lumetri_preset','crisp_voice_preserves','edit_transcript_words_leaves','compare_takes_builds_a_separate','canvas_placement_uses_lowest','safe_downward_move_swaps','ambiguous_downward_move_leaves','targeted_split_cut_changes','feedback_stacked_effects_export_has_picture_and_audio') {
+          foreach ($filter in 'background_loudness','premiere_lumetri_preset','crisp_voice_preserves','edit_transcript_words_leaves','smart_take_','canvas_placement_uses_lowest','safe_downward_move_swaps','ambiguous_downward_move_leaves','targeted_split_cut_changes','feedback_stacked_effects_export_has_picture_and_audio') {
             cargo test @buildArgs -- $filter --test-threads=2 | Tee-Object -Variable testOutput
             if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^test result: ok\. [1-9][0-9]* passed;')) { throw "Windows engine tests failed: $filter" }
           }
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-edit --lib 'personal_take_tests::' -- --test-threads=2 | Tee-Object -Variable testOutput
+          if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^test result: ok\. [1-9][0-9]* passed;')) { throw 'Smart Take matching tests did not pass' }
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-render --lib static_title -- --test-threads=2 | Tee-Object -Variable testOutput
+          if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^test result: ok\. [1-9][0-9]* passed;')) { throw 'Static title preview regression tests did not pass' }
           cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-export --lib cancellation_during_a_frame -- --test-threads=2 | Tee-Object -Variable testOutput
           if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^test result: ok\. [1-9][0-9]* passed;')) { throw 'Active export cancellation test did not pass' }
       - name: Upload the single portable ZIP

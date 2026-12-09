@@ -1016,7 +1016,9 @@ fn smart_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("personal-smart-edit"));
     child.set_clip_rect(ui.clip_rect().intersect(body));
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
-        if ui.button("Compare takes").clicked(){ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-takes-open"),true));}
+        let compare = ui.button("Compare takes");
+        app.auto.add("text.smartEdit.compareTakes", compare.rect, "Compare takes");
+        if compare.clicked(){ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-takes-open"),true));}
         let fast=ui.button("Fast Auto Cut — no transcription");
         app.auto.add("text.fastAutoCut.open",fast.rect,"Fast Auto Cut");
         if fast.clicked(){ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-silence-open"),true));}
@@ -1102,6 +1104,7 @@ struct TakeReview {
     selected_media:Vec<filmcraft_project::ItemId>,
     groups:std::sync::Arc<Vec<Vec<filmcraft_edit::transcript::TakeSentence>>>,
     choices:Vec<Option<usize>>,
+    rough_cut: bool,
 }
 fn take_review_window(app:&mut FilmcraftApp,ctx:&egui::Context) {
     let id=egui::Id::unique("personal-takes-open");
@@ -1117,21 +1120,42 @@ fn take_review_window(app:&mut FilmcraftApp,ctx:&egui::Context) {
         review.choices=vec![Some(0);review.groups.len()];
         review.revision=Some(revision);review.sequence=sequence;review.selected_media=selection;
     }
+    let matched = review.groups.iter().filter(|group| group.len() > 1).count();
     let mut preview=None;
     let mut assemble=None;
     egui::Window::new("Smart Take Comparison").id(id.with("window")).open(&mut open).default_width(440.0).show(ctx,|ui|{
-        ui.label("Transcribe your recordings first. Select them in Project, or place them in the sequence. Review every sentence before assembling.");
-        ui.label(format!("{} sentence groups · {} with alternatives",review.groups.len(),review.groups.iter().filter(|g|g.len()>1).count()));
+        ui.label("Transcribe your recordings first. Select them in Project, or place them in the sequence.");
+        ui.horizontal(|ui| {
+            let compare = ui.selectable_value(&mut review.rough_cut, false, "Compare retakes");
+            app.auto.add("text.takes.compare", compare.rect, "Compare retakes");
+            let rough_cut = ui.selectable_value(&mut review.rough_cut, true, "Assemble rough cut");
+            app.auto.add("text.takes.roughCut", rough_cut.rect, "Assemble rough cut");
+        });
+        if !review.rough_cut && matched == 0 {
+            let text = "No matching retakes found. Single takes are available in the rough cut.";
+            let response = ui.label(text);
+            app.auto.add("text.takes.noAlternatives", response.rect, text);
+        } else if !review.rough_cut {
+            ui.label(format!("{matched} retake groups. Unmatched lines are excluded."));
+        }
         egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{
+            let mut number = 0;
             for (i,group) in review.groups.iter().enumerate(){
+                if !review.rough_cut && group.len() < 2 { continue; }
+                number += 1;
                 ui.separator();
-                ui.horizontal(|ui|{ui.strong(format!("Sentence {}",i+1));if group.len()==1 {ui.label("No other match");}
+                ui.horizontal(|ui|{
+                    let label = ui.strong(format!("{} {number}", if review.rough_cut { "Sentence" } else { "Retake group" }));
+                    app.auto.add(&format!("text.takes.group.{i}"), label.rect, "Take group");
+                    if group.len() == 1 { ui.label("Single take"); }
                     let mut keep=review.choices[i].is_some();
                     if ui.checkbox(&mut keep,"Include").changed(){review.choices[i]=keep.then_some(0);}
                 });
                 for (j,take) in group.iter().enumerate(){
                     ui.horizontal_wrapped(|ui|{
-                        if ui.radio(review.choices[i]==Some(j),format!("Take {}",j+1)).clicked(){review.choices[i]=Some(j);}
+                        if review.rough_cut {
+                            if ui.radio(review.choices[i]==Some(j),format!("Take {}",j+1)).clicked(){review.choices[i]=Some(j);}
+                        } else { ui.label(format!("Take {}",j+1)); }
                         if ui.small_button("Preview source").clicked(){preview=Some((take.item,take.start));}
                         ui.label(&take.text);
                         if let Some(item)=app.session.project.item(take.item) {ui.small(&item.name);}
@@ -1139,10 +1163,18 @@ fn take_review_window(app:&mut FilmcraftApp,ctx:&egui::Context) {
                 }
             }
         });
-        ui.label("Creates a separate rough-cut sequence. All original recordings and your existing sequence stay intact.");
-        let any=review.choices.iter().any(Option::is_some);
-        if ui.add_enabled(any,egui::Button::new("Assemble chosen takes")).clicked() {assemble=Some(false);}
-        if ui.add_enabled(any,egui::Button::new("Build comparison sequence")).on_hover_text("All included takes, back-to-back within a group, with 12 seconds between groups.").clicked() {assemble=Some(true);}
+        if review.rough_cut {
+            ui.label("Creates a separate rough cut with one chosen take per included sentence.");
+            let any=review.choices.iter().any(Option::is_some);
+            if ui.add_enabled(any,egui::Button::new("Assemble chosen takes")).clicked() {assemble=Some(false);}
+        } else {
+            ui.label("Creates a separate sequence. Retakes play back-to-back, with five seconds between matched groups.");
+            let any=review.groups.iter().zip(&review.choices).any(|(group, choice)| group.len()>1 && choice.is_some());
+            let build = ui.add_enabled(any,egui::Button::new("Build comparison sequence"));
+            app.auto.add("text.takes.buildComparison", build.rect, "Build comparison sequence");
+            if let Some(element) = app.auto.elements.last_mut() { element.enabled = Some(any); }
+            if build.clicked() {assemble=Some(true);}
+        }
     });
     if let Some((item,start))=preview {
         if let Err(e)=app.session.execute("source.open",json!({"item":item.0})).and_then(|_|app.session.execute("source.setPlayhead",json!({"time":start.0}))){app.ui.status=e.to_string();}

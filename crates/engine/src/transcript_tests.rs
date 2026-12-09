@@ -297,7 +297,7 @@ fn fast_auto_cut_reviews_silence_without_a_model_and_ripples_picture_and_sound()
 }
 
 #[test]
-fn compare_takes_builds_a_separate_sequence_with_contiguous_groups_and_twelve_second_gaps() {
+fn smart_take_comparison_skips_singletons_and_places_matched_groups_five_seconds_apart() {
     let dir=tempfile::tempdir().unwrap();
     let mut s=Session::default();
     s.execute("file.newSequence",json!({"name":"Original", "fps":24,"video":1,"audio":1})).unwrap();
@@ -311,7 +311,8 @@ fn compare_takes_builds_a_separate_sequence_with_contiguous_groups_and_twelve_se
         let path=dir.path().join(format!("take-{i}.wav"));
         std::fs::write(&path,filmcraft_media::wav::write_wav16(&vec![0.0; 48000*5],1,48000)).unwrap();
         let item=s.execute("file.import",json!({"paths":[path]})).unwrap()["items"][0].as_u64().unwrap();
-        let mut words=line("Design the brand identity.",0.4+i as f64*0.2);
+        let mut words=line(if i == 0 {"Design the brand identity."} else {"Design the grand identity."},0.4+i as f64*0.2);
+        if i == 0 { words.extend(line("Keep only in rough cut.", 1.1)); }
         words.extend(line("Choose a strong typeface.",2.0+i as f64*0.3));
         s.execute("transcript.set",json!({"item":item,"transcript":Transcript{language:"en".into(),words,..Default::default()}})).unwrap();
         sources.push(item);
@@ -319,17 +320,37 @@ fn compare_takes_builds_a_separate_sequence_with_contiguous_groups_and_twelve_se
     s.execute("project.select",json!({"items":sources})).unwrap();
     let before=s.project.clone();
     let revision=s.revision;
-    let result=s.execute("transcript.assembleTakes",json!({"revision":revision,"choices":[0,0],"reviewAll":true})).unwrap();
+    let all = crate::transcript::take_groups(&s);
+    assert_eq!(all.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1, 2]);
+    let result=s.execute("transcript.assembleTakes",json!({"revision":revision,"choices":[0,0,0],"reviewAll":true})).unwrap();
+    assert_eq!(result["groups"], 2);
     assert_eq!(result["takes"],4);
     let comparison=s.active_sequence().unwrap();
     let clips=&comparison.audio_tracks[0].items;
     assert_eq!(clips.len(),4);
     assert_eq!(clips[0].end(),clips[1].start);
     assert_eq!(clips[2].end(),clips[3].start);
-    assert_eq!(clips[2].start-clips[1].end(),Tick::from_seconds_f64(12.0));
+    let rate = comparison.settings.frame_rate;
+    assert_eq!(clips[0].start, Tick::ZERO);
+    assert_eq!(clips[2].start-clips[1].end(),rate.snap_nearest(Tick::from_seconds_f64(5.0)));
+    for clip in clips {
+        assert_eq!(rate.snap(clip.start), clip.start);
+        assert_eq!(rate.snap(clip.end()), clip.end());
+    }
     assert_eq!(s.project.sequence(original),before.sequence(original));
     s.undo().unwrap();
     assert_eq!(s.project,before);
+
+    // The same selection produces one take per sentence, including the singleton, in the rough cut.
+    s.state.active_sequence = Some(original);
+    s.execute("project.select", json!({"items":sources})).unwrap();
+    let assembled = s.execute("transcript.assembleTakes", json!({"revision": s.revision, "choices":[1,0,0]})).unwrap();
+    assert_eq!(assembled["takes"], 3);
+    let rough_cut = s.active_sequence().unwrap();
+    assert_eq!(rough_cut.audio_tracks[0].items.len(), 3);
+    for pair in rough_cut.audio_tracks[0].items.windows(2) {
+        assert_eq!(pair[0].end(), pair[1].start);
+    }
 }
 
 #[test]

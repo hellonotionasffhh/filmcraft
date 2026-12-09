@@ -218,6 +218,47 @@ impl Layer {
     }
 }
 
+/// A representative frame for a run of visually identical graphics in the Program monitor.
+/// Deliberately decline video, captions, transitions, animated properties and pixel effects.
+/// Output resolution and project revision are still part of the monitor cache key.
+pub fn static_title_frame(project: &Project, seq: &Sequence, frame: i64) -> Option<i64> {
+    if frame < 0 || seq.caption_tracks.iter().any(|track| !track.captions.is_empty()) {
+        return None;
+    }
+    let rate = seq.settings.frame_rate;
+    let t = rate.tick_of(frame);
+    let mut first = Tick::ZERO;
+    let mut titles = 0;
+    for track in seq.video_tracks.iter().filter(|tr| tr.enabled) {
+        if !track.transitions.is_empty() {
+            return None;
+        }
+        let count = track.items.partition_point(|item| item.start <= t);
+        let Some(last) = count.checked_sub(1).map(|i| &track.items[i]) else { continue };
+        // item_at picks the last starting clip. Keep its start boundary even if disabled:
+        // selecting an older frame must not make the obscured previous clip come back.
+        first = first.max(last.start);
+        if t >= last.end() {
+            first = first.max(last.end());
+        } else if last.enabled {
+            if !project.item(last.item).is_some_and(|p| matches!(p.kind, ItemKind::Graphic { .. }))
+                || last.has_standard_effects() || last.has_opacity_masks()
+                || last.graphic.as_ref().is_some_and(|m| m.roll.mode != filmcraft_project::RollMode::Off)
+                || last.effects.iter().any(|e| e.is_animated())
+            {
+                return None;
+            }
+            titles += 1;
+        }
+    }
+    if titles == 0 {
+        return None;
+    }
+    let n = rate.frame_at(first);
+    let n = if rate.tick_of(n) < first { n.saturating_add(1) } else { n };
+    (n <= frame).then_some(n)
+}
+
 /// Render a sequence, or only its video track `only` (a multi-camera angle; drawn even when the
 /// track's output is off).
 pub(crate) fn render_seq_tracks(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, sources: &dyn SourceProvider, only: Option<usize>) -> Image {

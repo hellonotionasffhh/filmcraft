@@ -526,6 +526,12 @@ impl PreviewStore {
         out
     }
 
+    /// A monitor sharing a single live picture over many identical frames must not conflate
+    /// that picture with an already-rendered, potentially differently encoded preview.
+    pub fn has_video_previews(&self) -> bool {
+        !self.video.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// The preview frame for sequence frame `frame`, if its segment has been rendered.
     pub fn frame(&self, pool: &MediaPool, project: &Arc<Project>, seq: ItemId, frame: i64, scale: f32) -> Option<Arc<VideoFrame>> {
         if self.files.read().unwrap_or_else(|e| e.into_inner()).is_empty() {

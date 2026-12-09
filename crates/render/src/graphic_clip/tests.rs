@@ -583,3 +583,66 @@ fn grouped_animated_titles_composite_identically_from_tight_regions() {
         eprintln!("layer pixels drawn at 1080p: {old} -> {new}");
     }
 }
+
+#[test]
+fn static_title_plans_and_monitor_spans_reuse_exact_pictures() {
+    use crate::plan::{DeviceCaps, FramePlan, plan_frame};
+    use crate::{RenderOptions, SourceMap, static_title_frame};
+    use filmcraft_project::{ItemKind, Label, Project, SequenceSettings, TrackKind};
+    use filmcraft_time::{FrameRate, TimeRange};
+    let rate = FrameRate::FPS_25;
+    let (w, h) = (1024, 720);
+    let mut p = Project::new("ten static titles");
+    let sid = p.new_sequence("Titles", SequenceSettings { width: w, height: h, frame_rate: rate, ..Default::default() }, 10, 0, None);
+    for i in 0..10 {
+        let id = p.add_item("Title", Label::Rose, ItemKind::Graphic { width: w, height: h, rate }, None);
+        let start = if i == 9 { rate.tick_of(6) + Tick(1) } else { Tick::ZERO };
+        let mut item = p.make_track_item(id, TrackKind::Video, start, TimeRange::new(Tick::ZERO, rate.tick_of(120)), rate).unwrap();
+        item.effects.push(new_text_layer(&format!("Title {i}"), Vec2::new(60.0, 45.0 + 45.0 * i as f64), 28.0));
+        p.sequence_mut(sid).unwrap().video_tracks[i].items.push(item);
+    }
+    let s = p.sequence(sid).unwrap();
+    assert_eq!(static_title_frame(&p, s, 6), Some(0));
+    assert_eq!(static_title_frame(&p, s, 7), Some(7));
+    assert_eq!(static_title_frame(&p, s, 100), Some(7));
+    let p_at = |p: &Project, frame| plan_frame(p, sid, rate.tick_of(frame), RenderOptions::default(), DeviceCaps::NONE, &SourceMap::default());
+    let FramePlan::Layers { layers: first, .. } = p_at(&p, 7) else { panic!("wanted a GPU layer plan") };
+    let FramePlan::Layers { layers: second, .. } = p_at(&p, 100) else { panic!("wanted a GPU layer plan") };
+    assert_eq!(first.len(), 10);
+    assert_eq!(second.len(), 10);
+    assert!(first.iter().zip(&second).all(|(a, b)| Arc::ptr_eq(&a.frame, &b.frame)), "all ten upload identities are stable");
+    let now = crate::render_sequence(&p, sid, rate.tick_of(7), RenderOptions::default(), &SourceMap::default());
+    let later = crate::render_sequence(&p, sid, rate.tick_of(100), RenderOptions::default(), &SourceMap::default());
+    assert!(now.px.iter().zip(&later.px).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+    if std::env::var_os("FILMCRAFT_STATIC_TITLE_BENCH").is_some() {
+        let forward = (7..67).collect::<Vec<_>>();
+        let scrub = (0..30).map(|i| if i % 2 == 0 { 99-i } else { 8+i }).collect::<Vec<_>>();
+        for (mode, frames) in [("forward playback", forward), ("back/forth scrubbing", scrub)] {
+            for reuse in [false, true, true, false] {
+                let started = std::time::Instant::now();
+                let mut requested = std::collections::HashSet::new();
+                let mut rendered = 0;
+                for &frame in &frames {
+                    let key = if reuse { static_title_frame(&p, s, frame).unwrap_or(frame) } else { frame };
+                    if requested.insert(key) {
+                        let img = std::hint::black_box(crate::render_sequence(&p, sid, rate.tick_of(key), RenderOptions::default(), &SourceMap::default()));
+                        filmcraft_frame::pool::recycle_f32(img.px);
+                        rendered += 1;
+                    }
+                }
+                eprintln!("{mode}: reuse={reuse}, {rendered} render requests in {:.2} ms", started.elapsed().as_secs_f64()*1e3);
+            }
+        }
+    }
+
+    let item = &mut p.sequence_mut(sid).unwrap().video_tracks[0].items[0];
+    let pos = item.effect_mut("motion").unwrap().params.get_mut("position").unwrap();
+    pos.put_keyframe(rate.tick_of(7), ParamValue::Vec2(Vec2::new(w as f64 / 2.0, h as f64 / 2.0)));
+    pos.put_keyframe(rate.tick_of(100), ParamValue::Vec2(Vec2::new(w as f64 / 2.0 + 14.0, h as f64 / 2.0 + 14.0)));
+    let s = p.sequence(sid).unwrap();
+    assert_eq!(static_title_frame(&p, s, 20), None);
+    let FramePlan::Layers { layers: changed, .. } = p_at(&p, 100) else { panic!("wanted a GPU layer plan") };
+    assert!(!Arc::ptr_eq(&changed[0].frame, &first[0].frame), "an animated title keeps its own pixels");
+    assert!(changed.iter().skip(1).zip(first.iter().skip(1)).all(|(a,b)| Arc::ptr_eq(&a.frame,&b.frame)), "unchanged titles still reuse uploads during animation");
+}

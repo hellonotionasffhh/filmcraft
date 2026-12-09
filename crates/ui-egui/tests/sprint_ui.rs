@@ -28,6 +28,8 @@ mod transform_handles_ui;
 mod edit_point_menu_ui;
 #[path = "it/smart_edit_ui.rs"]
 mod smart_edit_ui;
+#[path = "it/scrub_stream_ui.rs"]
+mod scrub_stream_ui;
 #[path = "it/timeline_scroll_ui.rs"]
 mod timeline_scroll_ui;
 #[path = "it/export_ui.rs"]

@@ -150,3 +150,48 @@ fn caption_review_regenerates_the_chosen_track_from_saved_words() {
     d.exec("edit.undo", json!({}));
     assert_eq!(read(&d).captions[0].text, "before");
 }
+
+
+#[test]
+fn smart_take_comparison_hides_unrelated_singletons() {
+    let mut d = Driver::demo();
+    let clip = d.harness.state().session.active_sequence().unwrap().audio_tracks[0].items[0].clone();
+    let time = |seconds| (clip.source_in + filmcraft_time::Tick::from_seconds_f64(seconds)).0;
+    let words: Vec<_> = ["Paint", "a", "portrait.", "Record", "a", "podcast."]
+        .into_iter().enumerate().map(|(i, text)| {
+            let start = 0.2 + i as f64 * 0.2;
+            json!({"text": text, "start": time(start), "end": time(start + 0.1)})
+        }).collect();
+    d.exec("transcript.set", json!({"item": clip.item.0, "transcript": {"language": "en", "words": words}}));
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    d.frames(3);
+    d.click("text.tab.Smart Edit");
+    d.click("text.smartEdit.compareTakes");
+    assert!(d.has("text.takes.noAlternatives"));
+    assert!(!d.has("text.takes.group.0"));
+    assert_eq!(d.ok("ui.elements", json!({"prefix":"text.takes.buildComparison"}))[0]["enabled"], false);
+    d.click("text.takes.roughCut");
+    assert!(d.has("text.takes.group.0"));
+    assert!(d.has("text.takes.group.1"));
+    assert!(!d.has("text.takes.noAlternatives"));
+
+    let original = d.harness.state().session.state.active_sequence;
+    let paired: Vec<_> = ["Pick", "a", "bold", "typeface.", "Pick", "a", "bold", "typeface.", "Record", "a", "podcast."]
+        .into_iter().enumerate().map(|(i, text)| {
+            let start = 0.2 + i as f64 * 0.16;
+            json!({"text": text, "start": time(start), "end": time(start + 0.13)})
+        }).collect();
+    d.exec("transcript.set", json!({"item": clip.item.0, "transcript": {"language": "en", "words": paired}}));
+    d.frames(2);
+    d.click("text.takes.compare");
+    assert!(d.has("text.takes.group.0"));
+    assert!(!d.has("text.takes.group.1"));
+    assert_eq!(d.ok("ui.elements", json!({"prefix":"text.takes.buildComparison"}))[0]["enabled"], true);
+    d.click("text.takes.buildComparison");
+    let session = &d.harness.state().session;
+    assert_ne!(session.state.active_sequence, original);
+    let clips = &session.active_sequence().unwrap().audio_tracks[0].items;
+    assert_eq!(clips.len(), 2);
+    assert_eq!(clips[0].end(), clips[1].start);
+
+}

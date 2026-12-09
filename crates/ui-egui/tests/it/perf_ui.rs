@@ -335,3 +335,71 @@ fn playback_at_a_newer_revision_keeps_the_frame_being_rendered() {
     d.ready(key(frame, 9001));
     d.ready(key(frame, 9002));
 }
+
+#[test]
+fn ten_static_titles_play_and_scrub_without_recompositing_each_position() {
+    use filmcraft_engine::Session;
+    use filmcraft_geom::Vec2;
+    use filmcraft_project::graphic::new_text_layer;
+    use filmcraft_project::{ItemKind, Label, TrackKind};
+    use filmcraft_time::{Tick, TimeRange};
+    let mut session = Session::default();
+    session.execute("file.newProject", json!({"name": "Ten titles"})).unwrap();
+    session.execute("file.newSequence", json!({"name": "Titles","video":10,"audio":0})).unwrap();
+    let seq = session.state.active_sequence.unwrap();
+    let rate = session.sequence_rate();
+    let project = std::sync::Arc::make_mut(&mut session.project);
+    let (w, h) = {
+        let settings = &project.sequence(seq).unwrap().settings;
+        (settings.width, settings.height)
+    };
+    for i in 0..10 {
+        let id = project.add_item("Text", Label::Rose, ItemKind::Graphic { width: w, height: h, rate }, None);
+        let mut item = project.make_track_item(id, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, Tick::from_seconds_f64(120.0)), rate).unwrap();
+        item.effects.push(new_text_layer(&format!("Title {i}"), Vec2::new(100.0, 100.0 + 60.0 * i as f64), 44.0));
+        project.sequence_mut(seq).unwrap().video_tracks[i].items.push(item);
+    }
+
+    let (tx, rx) = channel();
+    let mut app = FilmcraftApp::new(session).with_control(rx);
+    app.audio = None;
+    let harness = build(builder().with_step_dt(1.0 / 60.0), app);
+    let mut d = start(Driver { harness, tx });
+    let initial = d.settled();
+    assert_eq!(initial.frame, 0);
+    let jobs = |d: &mut Driver| d.ok("perf.stats", json!({}))["frames"]["jobs"].as_u64().unwrap();
+    let before = jobs(&mut d);
+    d.app().play(1.0);
+    for _ in 0..45 {
+        d.frames(1);
+        std::thread::sleep(Duration::from_millis(2));
+        let shown = d.harness.state().program_picture().unwrap();
+        assert_eq!(shown, d.due(shown), "normal playback displayed the real logical playhead");
+    }
+    let playing = d.harness.state().program_picture().unwrap();
+    assert!(playing.frame >= 6, "normal playback advanced: {playing:?}");
+    d.app().stop();
+
+    let [x, y, w, h] = d.expect_rect("timeline.ruler");
+    let at = |dx| egui::pos2(x as f32 + dx, (y + h * 0.5) as f32);
+    let from = at(25.0);
+    let to = at((w as f32 * 0.35).max(60.0));
+    let push = |d: &mut Driver, e| {
+        d.harness.input_mut().events.push(e);
+        d.frames(1);
+    };
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    push(&mut d, egui::Event::PointerMoved(from));
+    push(&mut d, press(from, true));
+    let first_drag = d.harness.state().program_picture().unwrap();
+    for i in 1..=22 {
+        push(&mut d, egui::Event::PointerMoved(from.lerp(to, i as f32 / 22.0)));
+        let shown = d.harness.state().program_picture().unwrap();
+        assert_eq!(shown, d.due(shown), "each real ruler movement displayed the exact logical frame");
+    }
+    push(&mut d, press(to, false));
+    let dragged = d.settled();
+    assert!(dragged.frame > first_drag.frame, "ruler drag moved the playhead");
+    let after = jobs(&mut d);
+    assert!(after.saturating_sub(before) <= 2, "a stable ten-title picture must not issue a render for every playback/drag position: {before}→{after}");
+}
