@@ -89,10 +89,15 @@ fn shortcut_edits_the_cue_at_playhead_not_an_old_selection() {
     let target = d.exec("captions.add", json!({"track":track,"seconds":2.0,"durationSeconds":1.0,"text":"current"}))["caption"].as_u64().unwrap();
     d.exec("captions.select", json!({"captions":[first]}));
     d.exec("playhead.set", json!({"seconds":2.5}));
+    let session = &d.harness.state().session;
+    let parked = session.playhead();
+    // Set Playhead rounds to a frame on the demo's 23.976 timeline, not the raw seconds tick.
+    assert_eq!(parked, session.sequence_rate().snap(filmcraft_time::Tick::from_seconds_f64(2.5)));
+    assert_eq!(session.state.caption_selection.as_slice(), &[filmcraft_project::ClipId(first)]);
     d.ok("ui.key", json!({"key":"Cmd+Alt+Shift+C"}));
     d.frames(3);
-    assert_eq!(d.harness.state().session.state.caption_selection[0].0, target);
-    assert_eq!(d.harness.state().session.playhead(), filmcraft_time::Tick::from_seconds_f64(2.5));
+    assert_eq!(d.harness.state().session.state.caption_selection.as_slice(), &[filmcraft_project::ClipId(target)]);
+    assert_eq!(d.harness.state().session.playhead(), parked, "the shortcut must not move the parked playhead");
     d.ok("ui.key", json!({"key":"End"}));
     d.ok("ui.type", json!({"text":" edited"}));
     d.ok("ui.key", json!({"key":"Escape"}));
