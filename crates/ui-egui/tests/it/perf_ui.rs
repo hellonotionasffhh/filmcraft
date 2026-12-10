@@ -391,12 +391,26 @@ fn ten_static_titles_play_and_scrub_without_recompositing_each_position() {
     let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     push(&mut d, egui::Event::PointerMoved(from));
     push(&mut d, press(from, true));
+    // The dock may paint Program before Timeline handles this pass's input. Permit that
+    // draw order, but require the cached picture to follow on the very next UI pass, without
+    // sleeping or waiting for a worker (or for mouse release).
+    d.frames(1);
     let first_drag = d.harness.state().program_picture().unwrap();
+    assert_eq!(first_drag, d.due(first_drag), "the monitor followed the initial ruler press");
+    let mut last = first_drag;
+    let mut advances = 0;
     for i in 1..=22 {
         push(&mut d, egui::Event::PointerMoved(from.lerp(to, i as f32 / 22.0)));
+        let due = d.due(last);
         let shown = d.harness.state().program_picture().unwrap();
-        assert_eq!(shown, d.due(shown), "each real ruler movement displayed the exact logical frame");
+        assert!(shown == last || shown == due, "ruler move {i}: only the previous or current picture is valid; shown {shown:?}, previous {last:?}, due {due:?}");
+        d.frames(1);
+        let shown = d.harness.state().program_picture().unwrap();
+        assert_eq!(shown, due, "ruler move {i}: the next UI pass must show the exact logical frame while dragging");
+        advances += usize::from(due.frame > last.frame);
+        last = due;
     }
+    assert!(advances >= 12, "the drag must exercise a stream of distinct positions");
     push(&mut d, press(to, false));
     let dragged = d.settled();
     assert!(dragged.frame > first_drag.frame, "ruler drag moved the playhead");
