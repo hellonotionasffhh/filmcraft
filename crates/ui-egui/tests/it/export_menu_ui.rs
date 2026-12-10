@@ -84,6 +84,42 @@ fn file_export_entries_ask_for_the_destination() {
 }
 
 #[test]
+fn premiere_xml_handoff_shows_caption_warning_from_file_menu() {
+    use filmcraft_project::{Caption, CaptionFormat, CaptionTrack, ClipId, TrackId};
+    let dir = tmp("premiere");
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name":"Rough cut"})).unwrap();
+    let sequence = s.state.active_sequence.unwrap();
+    let q = Arc::make_mut(&mut s.project).sequence_mut(sequence).unwrap();
+    let mut captions = CaptionTrack::new(TrackId(900), "Dialogue".into(), CaptionFormat::Subtitle);
+    captions.captions.push(Caption {
+        id: ClipId(901),
+        start: q.settings.frame_rate.tick_of(0),
+        duration: q.settings.frame_rate.tick_of(24),
+        text: "Keep these words".into(),
+        speaker: None,
+        cue_id: None,
+        style_overrides: None,
+        settings: String::new(),
+    });
+    q.caption_tracks.push(captions);
+    let before = s.project.clone();
+    let mut d = Driver::new(s, Some(dir.clone()), Asked::default());
+    d.ok("ui.menu.invoke", json!({"id":"file.exportFcp7Xml"}));
+    d.frames(3);
+    let entries = d.ok("ui.elements", json!({"prefix":"premiereXml.report.entry."}));
+    assert!(entries.to_string().contains("Captions are not in the Premiere XML"), "{entries}");
+    assert!(entries.to_string().contains("SRT"), "{entries}");
+    let path = dir.join("Rough cut.xml");
+    assert!(std::fs::read_to_string(path).unwrap().contains("<xmeml"));
+    assert_eq!(*d.harness.state().session.project, *before, "export does not modify the working project");
+    d.ok("ui.click", json!({"id":"premiereXml.report.done"}));
+    d.frames(2);
+    assert!(d.ids("premiereXml.report.").is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cancelling_the_save_panel_writes_nothing_and_reports_no_error() {
     let asked = Asked::default();
     let mut d = Driver::new(session(), None, asked.clone());

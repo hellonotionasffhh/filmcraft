@@ -161,6 +161,11 @@ pub(crate) fn job_has_progress(job: &filmcraft_engine::Job, stage: &str) -> bool
     if job.progress.total.load(Ordering::Relaxed) == 0 || job.progress.cancel.load(Ordering::Relaxed) {
         return false;
     }
+    // Video frames are counted before the container is finalized; "100%" there would
+    // make a long file write look stalled. Loudness measurement also has no frame count.
+    if stage == "Finishing file" || stage == "Measuring loudness" || (stage.starts_with("Preparing ") && stage.ends_with(" encoder")) {
+        return false;
+    }
     if job.label.starts_with("Transcribing") &&
         (stage.is_empty() || stage == "Loading speech model" || stage.starts_with("Reading audio:")) {
         return false;

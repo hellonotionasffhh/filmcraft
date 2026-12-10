@@ -76,6 +76,41 @@ fn tool_button(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, icon: Icon, i
     resp.on_hover_text(label).clicked() && enabled
 }
 
+/// Focus the editable cue at the playhead, regardless of any stale row selection.
+pub(crate) fn edit_caption_at_playhead(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    let track_key = egui::Id::unique("text-cap-track");
+    let t = app.session.playhead();
+    let seq = app.session.active_sequence().ok_or_else(|| "Open a sequence to edit captions".to_owned())?;
+    let preferred = ctx.data(|d| d.get_temp::<usize>(track_key)).or_else(|| {
+        app.session.state.caption_selection.first().and_then(|id| seq.caption_tracks.iter().position(|tr| tr.caption(*id).is_some()))
+    });
+    let editable = |i: usize, tr: &filmcraft_project::CaptionTrack| {
+        if !tr.enabled || tr.locked {
+            return None;
+        }
+        tr.caption_at(t).map(|cue| (i, cue.id))
+    };
+    let at = preferred.and_then(|i| seq.caption_tracks.get(i).and_then(|tr| editable(i, tr)))
+        .or_else(|| seq.caption_tracks.iter().enumerate().find_map(|(i, tr)| editable(i, tr)));
+    let (track, cue) = at.ok_or_else(|| "No editable caption at the playhead".to_owned())?;
+    if app.session.mixrec.active() || app.session.mcrec.active() || app.session.voiceover.recording() {
+        return Err("Stop recording before editing the caption at the playhead".into());
+    }
+    if app.playback.playing || app.playback.preroll.is_some() {
+        app.stop();
+    }
+    app.session.execute("captions.select", json!({"captions":[cue.0]})).map_err(|e| e.to_string())?;
+    app.show_panel(crate::dock::PanelKind::Text);
+    app.ui.text_tab = "Captions".into();
+    app.ui.caption_search.clear();
+    ctx.data_mut(|d| {
+        d.insert_temp(track_key, track);
+        d.insert_temp(egui::Id::unique("caption-edit-at-playhead"), cue.0);
+    });
+    ctx.request_repaint();
+    Ok(json!({"caption":cue.0}))
+}
+
 fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let project = app.session.project.clone();
@@ -205,6 +240,12 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let q = app.ui.caption_search.to_lowercase();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list.shrink(4.0)).id_salt("caption-list"));
     let current = track.caption_at(ph).map(|c| c.id);
+    let edit_request = ui.data_mut(|d| {
+        let key = egui::Id::unique("caption-edit-at-playhead");
+        let cue = d.get_temp::<u64>(key);
+        d.remove::<u64>(key);
+        cue
+    });
     if current.is_none() {
         ui.data_mut(|d| d.remove::<u64>(egui::Id::unique("caption-follow")));
     }
@@ -268,6 +309,9 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             ui.label(egui::RichText::new(sp).size(11.0).color(t.text_dim).strong());
                         }
                         let key = egui::Id::unique(("cap-text", c.id.0));
+                        if edit_request == Some(c.id.0) {
+                            ui.memory_mut(|m| m.request_focus(key.with("te")));
+                        }
                         let mut buf = ui.data(|d| d.get_temp::<String>(key)).unwrap_or_else(|| c.text.clone());
                         let resp = if crate::rtl::has_rtl(&buf) && !ui.memory(|m| m.has_focus(key.with("te"))) {
                             reading_order(ui, &buf, key.with("te"))
@@ -300,6 +344,9 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 });
             });
             let row = fr.response.rect;
+            if edit_request == Some(c.id.0) {
+                ui.scroll_to_rect(row, Some(egui::Align::Center));
+            }
             if current == Some(c.id) {
                 ui.painter().rect_stroke(row, 3.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
                 // the list follows the playhead: each caption it reaches is brought to the middle

@@ -502,6 +502,9 @@ pub struct UiState {
     pub cinema_prev_focus: Option<PanelKind>,
     /// Transient status line shown in the footer.
     pub status: String,
+    /// Visible translation results from a Premiere-compatible XML export; never persisted.
+    #[serde(skip)]
+    pub(crate) premiere_xml_report: Option<(String, Vec<String>)>,
     /// A link the web browser couldn't open, shown with its address until closed
     /// ([`crate::links::show_failed`]).
     #[serde(default)]
@@ -1053,6 +1056,7 @@ impl Default for UiState {
             dark: true,
             show_scopes: false,
             status: String::new(),
+            premiere_xml_report: None,
             failed_link: None,
             eyedropper: None,
             keyframe_selection: Vec::new(),

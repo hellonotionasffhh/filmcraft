@@ -22,15 +22,22 @@ pub(super) fn poly_radius(n: u32, theta: f32, rot: f32) -> f32 {
 /// times (large radii: the result is smooth) and scaled back up.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bokeh(img: &mut Image, levels: u32, boost: f32, th: f32, sides: u32, rot: f32, rr: f32, rings: u32) {
+    let ctx = filmcraft_media::cancel::Context::current();
+    if crate::cancelled_in(&ctx) || img.w == 0 || img.h == 0 {
+        return;
+    }
     let (fw, fh) = (img.w, img.h);
     let mut work = img.clone();
     for _ in 0..levels {
+        if crate::cancelled_in(&ctx) {
+            return;
+        }
         work = work.downsample2();
     }
     // boost highlights (energy, not weight: bright points stay bright after averaging)
     if boost > 0.0 {
-        work.px.par_chunks_mut(4).for_each(|p| {
-            if p[3] <= 1e-6 {
+        work.px.par_chunks_mut(4).enumerate().for_each(|(i, p)| {
+            if p[3] <= 1e-6 || (i % 64 == 0 && crate::cancelled_in(&ctx)) {
                 return;
             }
             let l = luma(enc(Image::unpremul([p[0], p[1], p[2], p[3]])));
@@ -40,11 +47,17 @@ pub(crate) fn bokeh(img: &mut Image, levels: u32, boost: f32, th: f32, sides: u3
             }
         });
     }
+    if crate::cancelled_in(&ctx) {
+        return;
+    }
     let kernel = bokeh_kernel(sides, rot, rr, rings);
     let src = work.clone();
     let w = work.w;
     work.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         for x in 0..w {
+            if x % 64 == 0 && crate::cancelled_in(&ctx) {
+                return;
+            }
             let mut acc = [0f32; 4];
             for &(dx, dy, wt) in &kernel {
                 let p = src.get_clamped((x as isize).saturating_add(dx as isize), (y as isize).saturating_add(dy as isize));
@@ -55,6 +68,9 @@ pub(crate) fn bokeh(img: &mut Image, levels: u32, boost: f32, th: f32, sides: u3
             row[x * 4..x * 4 + 4].copy_from_slice(&acc);
         }
     });
+    if crate::cancelled_in(&ctx) {
+        return;
+    }
     *img = if levels > 0 { work.transformed(fw, fh, &Affine::scale(fw as f64 / work.w as f64, fh as f64 / work.h as f64)) } else { work };
 }
 

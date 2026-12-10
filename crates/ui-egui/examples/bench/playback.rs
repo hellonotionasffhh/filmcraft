@@ -82,6 +82,8 @@ pub fn build_sequence_fx(s: &mut Session, w: u32, h: u32, layers: &[(ItemId, f64
                         "lumetri" => &[("temperature", 18.0), ("contrast", 22.0)],
                         "sharpen" => &[("amount", 40.0)],
                         "gaussian_blur" => &[("blurriness", 8.0)],
+                        "directional_blur" => &[("length", 17.0), ("direction", 29.0)],
+                        "noise" => &[("amount", 13.0)],
                         "brightness_contrast" => &[("brightness", 10.0), ("contrast", 15.0)],
                         "proc_amp" => &[("contrast", 110.0)],
                         _ => &[],
@@ -612,6 +614,8 @@ struct Args {
     workers: usize,
     json: Option<String>,
     repeat: usize,
+    stress_export: Option<String>,
+    stress_cancel: bool,
 }
 
 fn parse_args() -> Args {
@@ -624,6 +628,8 @@ fn parse_args() -> Args {
         workers: FrameServer::default_workers(),
         json: None,
         repeat: 1,
+        stress_export: None,
+        stress_cancel: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -648,9 +654,11 @@ fn parse_args() -> Args {
             "--workers" => a.workers = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.workers),
             "--repeat" => a.repeat = it.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             "--json" => a.json = it.next(),
+            "--stress-export" => a.stress_export = Some(it.next().expect("--stress-export requires an output MP4 path")),
+            "--stress-cancel" => a.stress_cancel = true,
             "--help" | "-h" => {
                 println!(
-                    "bench_playback [--scenario h264-1080,stack3,stack3-blend,stack3-fx,stack10-motion,h264-2160,hevc-2160,vp9-2160,av1-2160,demo,after-preview,seek-storm] [--res full,half] [--cpu|--gpu] [--seconds 8] [--refresh 60] [--workers N] [--repeat N] [--json out.json]"
+                    "bench_playback [--scenario h264-1080,stack3,stack3-blend,stack3-fx,stack10-motion,stack4-video-10-titles,stack4-video-10-titles-static,h264-2160,hevc-2160,vp9-2160,av1-2160,demo,after-preview,seek-storm] [--res full,half] [--cpu|--gpu] [--seconds 8] [--refresh 60] [--workers N] [--repeat N] [--json out.json] [--stress-export new-output.mp4] [--stress-cancel]"
                 );
                 std::process::exit(0);
             }
@@ -727,6 +735,7 @@ pub fn scenario_session(name: &str) -> Option<(Session, ItemId)> {
             }
             seq
         }
+        "stack4-video-10-titles" | "stack4-video-10-titles-static" => stress_sequence(&mut s, name == "stack4-video-10-titles")?,
         "stack10-motion" => {
             let files = [fixture("a1080.mp4")?, fixture("b1080.mp4")?, fixture("c1080.mp4")?];
             let mut layers = Vec::new();
@@ -756,17 +765,26 @@ pub fn scenario_session(name: &str) -> Option<(Session, ItemId)> {
             let seq = build_sequence(&mut s, 1920, 1080, &layers, &[], 20.0);
             for i in 0..3 {
                 let y = 130.0 + 340.0 * i as f64;
-                let r = s.execute("graphics.newText", json!({
-                    "text": format!("Animated title {}", i + 1), "size": 58,
-                    "position": [160.0, y], "seconds": 20, "frame": 0, "newClip": true
-                })).ok()?;
+                let r = s
+                    .execute(
+                        "graphics.newText",
+                        json!({
+                            "text": format!("Animated title {}", i + 1), "size": 58,
+                            "position": [160.0, y], "seconds": 20, "frame": 0, "newClip": true
+                        }),
+                    )
+                    .ok()?;
                 let id = r["clip"].as_u64()?;
                 let len = Tick::from_seconds_f64(12.0);
                 for (time, pos, opacity) in [(0, [160.0, y], 100.0), (len.0, [280.0, y + 70.0], 70.0)] {
-                    s.execute("graphics.set", json!({
-                        "clip": id, "time": time, "keyframe": true,
-                        "props": {"position": pos, "opacity": opacity, "rotation": if time == 0 { 0.0 } else { 10.0 }}
-                    })).ok()?;
+                    s.execute(
+                        "graphics.set",
+                        json!({
+                            "clip": id, "time": time, "keyframe": true,
+                            "props": {"position": pos, "opacity": opacity, "rotation": if time == 0 { 0.0 } else { 10.0 }}
+                        }),
+                    )
+                    .ok()?;
                 }
             }
             seq
@@ -811,9 +829,170 @@ pub fn scenario_session(name: &str) -> Option<(Session, ItemId)> {
     Some((s, seq))
 }
 
+/// Shared full-length 1080p setup for the playback, seek and H.264 export stress modes.
+fn stress_sequence(s: &mut Session, animate: bool) -> Option<ItemId> {
+    let a = import(s, &fixture("stress-a1080-audio.mp4")?);
+    let b = import(s, &fixture("stress-b1080.mp4")?);
+    let c = import(s, &fixture("stress-c1080.mp4")?);
+    let d = import(s, &fixture("stress-d1080.mp4")?);
+    let layers = [
+        (a, 100.0, None, 0.0, 100.0),
+        (b, 65.0, Some((680.0, 420.0)), 0.0, 90.0),
+        (c, 48.0, Some((1180.0, 540.0)), 7.0, 77.0),
+        (d, 42.0, Some((1440.0, 735.0)), -5.0, 85.0),
+    ];
+    let fx: [&[&str]; 4] =
+        [&["gaussian_blur", "noise"], &["gaussian_blur", "lumetri"], &["directional_blur", "gaussian_blur"], &["gaussian_blur", "radial_blur_clip"]];
+    let seq = build_sequence_fx(s, 1920, 1080, &layers, &fx, 30.0);
+    s.edit("ten foreground tracks", |p, _| {
+        let rate = p.sequence(seq).expect("sequence").settings.frame_rate;
+        for i in 0..10 {
+            use filmcraft_project::{ItemKind, Label};
+            let id = p.add_item("Title", Label::Rose, ItemKind::Graphic { width: 1920, height: 1080, rate }, None);
+            let mut item =
+                p.make_track_item(id, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, rate.snap(Tick::from_seconds_f64(30.0))), rate).expect("title");
+            let pos = filmcraft_geom::Vec2::new(90.0 + (i % 2) as f64 * 750.0, 100.0 + 160.0 * (i / 2) as f64);
+            let mut text = filmcraft_project::graphic::new_text_layer(&format!("Overlay title {}", i + 1), pos, 44.0);
+            if animate && i >= 5 {
+                use filmcraft_project::Keyframe;
+                let mid = rate.snap(Tick::from_seconds_f64(15.0));
+                let end = rate.snap(Tick::from_seconds_f64(30.0));
+                for (property, original, shifted) in [
+                    ("position", ParamValue::Vec2(pos), ParamValue::Vec2(filmcraft_geom::Vec2::new(pos.x + 100.0, pos.y + 65.0))),
+                    ("rotation", ParamValue::Float(0.0), ParamValue::Float(12.0)),
+                    ("opacity", ParamValue::Float(100.0), ParamValue::Float(74.0)),
+                ] {
+                    text.params.get_mut(property).expect("title property").keyframes =
+                        vec![Keyframe::new(Tick::ZERO, original.clone()), Keyframe::new(mid, shifted), Keyframe::new(end, original)];
+                }
+                let (name, property, value) = match i {
+                    5 | 8 => ("gaussian_blur", "blurriness", 8.0),
+                    6 => ("directional_blur", "length", 12.0),
+                    7 => ("sharpen", "amount", 25.0),
+                    _ => ("noise", "amount", 6.0),
+                };
+                let mut effect = find_effect(name).expect("text effect").instance();
+                effect.params.get_mut(property).expect("effect strength").value = ParamValue::Float(value);
+                item.effects.push(effect);
+            }
+            item.effects.push(text);
+            let id = filmcraft_project::TrackId(p.alloc_id());
+            let mut track = filmcraft_project::Track::new(id, TrackKind::Video, format!("Overlay {}", i + 1));
+            track.items.push(item);
+            p.sequence_mut(seq).expect("sequence").video_tracks.push(track);
+        }
+        let audio = p
+            .make_track_item(a, TrackKind::Audio, Tick::ZERO, TimeRange::new(Tick::ZERO, rate.snap(Tick::from_seconds_f64(30.0))), rate)
+            .expect("audible source");
+        p.sequence_mut(seq).expect("sequence").audio_tracks[0].items.push(audio);
+        Ok(())
+    })
+    .ok()?;
+    Some(seq)
+}
+
+fn stress_export(path: &str, cancel: bool, workers: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let path = Path::new(path);
+    assert!(!path.exists(), "Choose a new path; the benchmark does not overwrite an existing export");
+    let mut s = Session::default();
+    let seq = stress_sequence(&mut s, true).expect("The stress fixture requires FFmpeg with libx264");
+    let q = s.project.sequence(seq).expect("stress sequence");
+    let expected_frames = q.settings.frame_rate.frame_at(q.duration());
+    assert!((q.duration().seconds() - 30.0).abs() < 0.05);
+    let initial = filmcraft_export::stage_times();
+    let t0 = Instant::now();
+    let started = s
+        .execute(
+            "file.exportMedia",
+            json!({
+                "path": path.to_string_lossy(), "format": "h264", "hardwareEncoding": "off", "gpuRendering": "off", "wait": !cancel,
+                "audio": true, "maxThreads": workers.max(1).min(16),
+            }),
+        )
+        .expect("start H.264 export");
+    let job = s.jobs.iter().find(|j| Some(j.id) == started["job"].as_u64()).expect("export job");
+    let (progress, result) = (job.progress.clone(), job.result.clone());
+    if cancel {
+        let setting_started = Instant::now();
+        while progress.total.load(Relaxed) == 0 && !progress.finished.load(Relaxed) {
+            assert!(setting_started.elapsed() < Duration::from_secs(45), "cancel test never started preparing frames");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(350));
+        let cancel_at = Instant::now();
+        s.execute("jobs.cancel", json!({"job": started["job"]})).expect("cancel H.264 job");
+        while result.lock().expect("job lock").is_none() {
+            assert!(cancel_at.elapsed() < Duration::from_secs(45), "cancel did not complete");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result = result.lock().expect("job lock");
+        let err = result.as_ref().expect("finished").as_ref().expect_err("must be cancelled");
+        assert!(err.to_ascii_lowercase().contains("cancel"), "{err}");
+        assert!(!path.exists(), "cancelled export must not publish a partial MP4");
+        println!("30-second H.264 export cancelled in {:.1} ms; no partial output", ms(cancel_at.elapsed()));
+        return;
+    }
+    let elapsed = t0.elapsed();
+    let stages = filmcraft_export::stage_times()
+        .iter()
+        .zip(&initial)
+        .map(|((stage, end), (_, start))| format!("{} {:.2}s", stage.name(), end.saturating_sub(*start) as f64 / 1e9))
+        .collect::<Vec<_>>();
+    let report_guard = result.lock().expect("job lock");
+    let report = report_guard.as_ref().expect("finished").as_ref().expect("completed export");
+    assert_eq!(report.frames, expected_frames as u64, "wrong export duration");
+    assert!(report.bytes > 0 && path.is_file());
+    let ffmpeg = crate::fixtures::ffmpeg().expect("FFmpeg output validation");
+    // Decode the actual output independently. -xerror turns damaged frames into a failed check.
+    let verified = Command::new(&ffmpeg)
+        .args(["-v", "error", "-xerror", "-progress", "pipe:1", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-f", "null", "-"])
+        .output()
+        .expect("decode H.264 output");
+    assert!(verified.status.success(), "FFmpeg could not decode the export cleanly: {}", String::from_utf8_lossy(&verified.stderr));
+    let decoded = String::from_utf8_lossy(&verified.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("frame=").and_then(|n| n.trim().parse::<u64>().ok()))
+        .last()
+        .expect("decoded frame count");
+    assert_eq!(decoded, report.frames, "muxed file and export report disagree");
+    let audio = Command::new(ffmpeg)
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
+        .output()
+        .expect("decode exported AAC");
+    assert!(audio.status.success(), "missing/damaged AAC: {}", String::from_utf8_lossy(&audio.stderr));
+    assert!((475_200..=484_800).contains(&audio.stdout.len()), "AAC is not about 30 seconds: {} bytes at 8kHz", audio.stdout.len());
+    let min_rms = audio
+        .stdout
+        .chunks_exact(16_000)
+        .map(|chunk| {
+            let power = chunk.chunks_exact(2).map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])).powi(2)).sum::<f64>();
+            (power / 8000.0).sqrt()
+        })
+        .fold(f64::INFINITY, f64::min);
+    assert!(min_rms > 100.0, "silent second in the continuous test tone: RMS {min_rms:.2}");
+    println!("Decoded AAC test tone present throughout; minimum one-second RMS: {min_rms:.1} / 32768");
+    println!(
+        "30-second 1080p H.264, {} frames, {} bytes, {:.2} s / {:.2} fps; stages: {}",
+        report.frames,
+        report.bytes,
+        elapsed.as_secs_f64(),
+        report.frames as f64 / elapsed.as_secs_f64(),
+        stages.join(", ")
+    );
+}
+
 /// `bench_playback` / `cargo xtask bench-playback`.
 pub fn cli_main() {
     let args = parse_args();
+    if let Some(path) = args.stress_export.as_deref() {
+        stress_export(path, args.stress_cancel, args.workers);
+        return;
+    }
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     println!(
         "FilmCraft playback bench: {} path, {} frame workers, {} cores, refresh {} Hz, {} s per play; load avg {}",
@@ -856,6 +1035,36 @@ pub fn cli_main() {
                         let mut r = bench.seek_storm(&s, seq, &mut display, *scale, 40, Duration::from_millis(150));
                         r.label = tag("seek");
                         reports.push(r);
+                    }
+                    "stack4-video-10-titles" | "stack4-video-10-titles-static" => {
+                        reports.push(bench.play(&s, seq, &mut display, *scale, Tick::ZERO, &tag("play")));
+                        // A fresh server avoids counting playback's warmed frames as scrub results.
+                        let scrub_bench = Bench {
+                            server: FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), args.workers),
+                            refresh_hz: args.refresh,
+                            seconds: args.seconds,
+                            draft: false,
+                        };
+                        let scrub = scrub_bench.scrub(
+                            &s,
+                            seq,
+                            &mut display,
+                            *scale,
+                            ScrubPlan { seeks: 6, drags: 3, drag_frames: 32, timeout: Duration::from_secs(3) },
+                        );
+                        let n = |a: &[f64]| if a.is_empty() { 0.0 } else { pct(a, 0.95) };
+                        println!(
+                            "{}: exact drag pictures {}/{}, seek p95 {:.1}ms, settle p95 {:.1}ms, {} timeouts",
+                            tag("scrub"),
+                            scrub.drag_shown,
+                            scrub.drag_steps,
+                            n(&scrub.seek_ms),
+                            n(&scrub.settle_ms),
+                            scrub.timeouts
+                        );
+                        out.push(json!({"scenario": name, "res": res_name, "path": path, "operation": "scrub",
+                            "drag_shown": scrub.drag_shown, "drag_steps": scrub.drag_steps, "seek_p95_ms": n(&scrub.seek_ms),
+                            "settle_p95_ms": n(&scrub.settle_ms), "timeouts": scrub.timeouts}));
                     }
                     "after-preview" => {
                         // Live play (effects rendered per frame), render previews, then play twice.

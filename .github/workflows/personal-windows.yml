@@ -186,7 +186,7 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
         shell: pwsh
         env:
-          FILMCRAFT_VERSION: 0.21.1-personal-feedback
+          FILMCRAFT_VERSION: 0.21.1-personal-stress-tested
         run: |
           ./packaging/windows/package.ps1 -Arch x64 -SkipBuild -PortableOnly
           $zip = @(Get-ChildItem dist/release/*-windows-x64-portable.zip -File)
@@ -226,7 +226,7 @@ jobs:
         run: |
           $buildArgs = @('--release','--locked','--target','x86_64-pc-windows-msvc','-p','filmcraft-ui-egui','--test','sprint_ui')
           $failed = @()
-          foreach ($module in 'selected_text_layers_share_style_in_the_properties_panel','copying_style_in_properties_pastes_to_selected_layers_without_replacing_words','workspaces_ui::timeline_expan','status_bar_ui::','caption_review_regenerates_the_chosen_track_from_saved_words','properties_styles_only_the_selected_cues_at_different_times','crop_corner_changes_two_boundaries_once_and_preserves_the_other_edges','blank_canvas_marquee_selects_text_and_shape_before_a_clip_is_selected','reduced_program_preview_is_visible_and_disappears_at_full_quality','chrome_ui::','perf_ui::','scrub_stream_ui::','timeline_trim_ui::','searching_graphic_fonts_keeps_the_popup_open','linked_edit_point_exposes_and_applies_j_and_l_cut','downward_video_drag_on_an_occupied_track','smart_edit_ui::','smart_take_comparison_hides_unrelated_singletons','follow_scroll_is_optional_remembers','export_button_locks_and_cancels','queue_cancel_shows_cancelling') {
+          foreach ($module in 'selected_text_layers_share_style_in_the_properties_panel','copying_style_in_properties_pastes_to_selected_layers_without_replacing_words','workspaces_ui::timeline_expan','status_bar_ui::','caption_review_regenerates_the_chosen_track_from_saved_words','properties_styles_only_the_selected_cues_at_different_times','crop_corner_changes_two_boundaries_once_and_preserves_the_other_edges','blank_canvas_marquee_selects_text_and_shape_before_a_clip_is_selected','reduced_program_preview_is_visible_and_disappears_at_full_quality','chrome_ui::','perf_ui::','scrub_stream_ui::','timeline_trim_ui::','searching_graphic_fonts_keeps_the_popup_open','linked_edit_point_exposes_and_applies_j_and_l_cut','downward_video_drag_on_an_occupied_track','smart_edit_ui::','smart_take_comparison_hides_unrelated_singletons','follow_scroll_is_optional_remembers','export_button_locks_and_cancels','queue_cancel_shows_cancelling','natural_voice_quick_action_uses_only_adjustable_noise_reduction','premiere_xml_handoff_shows_caption_warning_from_file_menu','shortcut_edits_the_cue_at_playhead_not_an_old_selection') {
             cargo test @buildArgs -- $module --test-threads=2 | Tee-Object -Variable testOutput
             if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^running [1-9][0-9]* tests?')) { $failed += $module }
           }
@@ -238,7 +238,7 @@ jobs:
           RUST_MIN_STACK: '16777216'
         run: |
           $buildArgs = @('--release','--locked','--target','x86_64-pc-windows-msvc','-p','filmcraft-engine','--lib')
-          foreach ($filter in 'background_loudness','premiere_lumetri_preset','crisp_voice_preserves','edit_transcript_words_leaves','smart_take_','canvas_placement_uses_lowest','safe_downward_move_swaps','ambiguous_downward_move_leaves','targeted_split_cut_changes','feedback_stacked_effects_export_has_picture_and_audio') {
+          foreach ($filter in 'background_loudness','premiere_lumetri_preset','crisp_voice_preserves','edit_transcript_words_leaves','smart_take_','canvas_placement_uses_lowest','safe_downward_move_swaps','ambiguous_downward_move_leaves','targeted_split_cut_changes','feedback_stacked_effects_export_has_picture_and_audio','natural_voice_reduces_noise_without_leveling_quiet_and_loud_phrases','premiere_xml_handoff_never_overwrites_native_premiere_project') {
             cargo test @buildArgs -- $filter --test-threads=2 | Tee-Object -Variable testOutput
             if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^test result: ok\. [1-9][0-9]* passed;')) { throw "Windows engine tests failed: $filter" }
           }
@@ -248,6 +248,61 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^test result: ok\. [1-9][0-9]* passed;')) { throw 'Static title preview regression tests did not pass' }
           cargo test --release --locked --target x86_64-pc-windows-msvc -p filmcraft-export --lib cancellation_during_a_frame -- --test-threads=2 | Tee-Object -Variable testOutput
           if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^test result: ok\. [1-9][0-9]* passed;')) { throw 'Active export cancellation test did not pass' }
+      - name: Check audio handoff, portable XML, and export cancellation boundaries
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+          RUST_MIN_STACK: '16777216'
+        run: |
+          $checks = @(
+            @('filmcraft-ui-egui', 'transport_handoff_zeroes_queued_scrub'),
+            @('filmcraft-ui-egui', 'source_playback_releases_the_scrub'),
+            @('filmcraft-interchange', 'premiere_xml_handoff'),
+            @('filmcraft-render', 'box_interior_and_edge_match_scalar_blur_rounding'),
+            @('filmcraft-export', 'cancellation_interrupts_container_relocation_io')
+          )
+          foreach ($row in $checks) {
+            cargo test --release --locked --target x86_64-pc-windows-msvc -p $row[0] --lib $row[1] -- --test-threads=1 | Tee-Object -Variable testOutput
+            if ($LASTEXITCODE -ne 0 -or !($testOutput -match '^test result: ok\. [1-9][0-9]* passed;')) { throw "Windows regression failed: $($row[0]) $($row[1])" }
+          }
+      - name: Exercise four sources and ten effect-heavy titles on Windows
+        shell: pwsh
+        timeout-minutes: 65
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+          RUST_MIN_STACK: '16777216'
+          RAYON_NUM_THREADS: '4'
+        run: |
+          # FFmpeg is an independent fixture generator/decoder for tests only, not shipped.
+          $ffArchive = Join-Path $env:RUNNER_TEMP 'ffmpeg-stress-fixtures.zip'
+          $ffRoot = Join-Path $env:RUNNER_TEMP 'ffmpeg-stress-fixtures'
+          Invoke-WebRequest -TimeoutSec 120 -Uri 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip' -OutFile $ffArchive
+          if ((Get-FileHash $ffArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') {
+            throw 'FFmpeg fixture tool hash did not match the pinned release'
+          }
+          Expand-Archive -LiteralPath $ffArchive -DestinationPath $ffRoot
+          $ffmpeg = @(Get-ChildItem $ffRoot -Filter ffmpeg.exe -File -Recurse)
+          if ($ffmpeg.Count -ne 1) { throw 'Expected one independent fixture tool' }
+          $env:FILMCRAFT_FFMPEG = $ffmpeg[0].FullName
+          $env:FILMCRAFT_FIXTURES = Join-Path $env:RUNNER_TEMP 'FilmCraft stress fixtures'
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p filmcraft-ui-egui --example bench_playback
+          if ($LASTEXITCODE -ne 0) { throw 'Could not compile the real playback benchmark' }
+          $bench = './target/x86_64-pc-windows-msvc/release/examples/bench_playback.exe'
+          $playbackReport = Join-Path $env:RUNNER_TEMP 'filmcraft-stress-playback.json'
+          & $bench --scenario stack4-video-10-titles,stack4-video-10-titles-static --res full --cpu --seconds 4 --workers 4 --json $playbackReport
+          if ($LASTEXITCODE -ne 0) { throw 'Layered full-resolution playback/scrubbing benchmark failed' }
+          $samples = (Get-Content -Raw -LiteralPath $playbackReport | ConvertFrom-Json).runs
+          foreach ($case in 'stack4-video-10-titles','stack4-video-10-titles-static') {
+            $cases = $samples | Where-Object { $_.scenario -eq $case -and $_.res -eq 'full' -and $_.path -eq 'cpu' }
+            if (!($cases | Where-Object { $_.due -gt 0 }) -or !($cases | Where-Object { $_.operation -eq 'scrub' -and $_.drag_steps -gt 0 })) {
+              throw "Missing full-resolution playback or ruler-scrub measurements for $case"
+            }
+          }
+          $samples | ConvertTo-Json -Depth 8 -Compress
+          & $bench --stress-export (Join-Path $env:RUNNER_TEMP 'filmcraft-stress-export.mp4') --workers 4
+          if ($LASTEXITCODE -ne 0) { throw 'Layered 30-second export or independent decode failed' }
+          & $bench --stress-export (Join-Path $env:RUNNER_TEMP 'filmcraft-stress-cancel.mp4') --stress-cancel --workers 4
+          if ($LASTEXITCODE -ne 0) { throw 'Layered export cancellation failed' }
       - name: Upload the single portable ZIP
         if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release build]') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

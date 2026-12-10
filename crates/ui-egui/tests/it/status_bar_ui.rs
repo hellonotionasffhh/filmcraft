@@ -176,3 +176,25 @@ fn transcription_stage_is_visible_without_fake_percent_and_tasks_cancel_the_job(
     let (_, label) = d.element("progress.job.902");
     assert!(label.ends_with("Cancelled"), "{label}");
 }
+
+#[test]
+fn export_status_reports_actual_work_without_a_fake_finished_percentage() {
+    let mut d = Driver::new();
+    let job = Job { id: 903, label: "Exporting".into(), progress: Default::default(), result: Default::default() };
+    d.app().session.jobs.push(job.clone());
+    *job.progress.status.lock().unwrap() = "Preparing H.264 encoder".into();
+    d.frames(3);
+    let (_, label) = d.element("status.job.label");
+    assert!(label.contains("Preparing H.264 encoder") && !label.contains('%'), "{label}");
+    *job.progress.status.lock().unwrap() = "Rendering and encoding · H.264 (software)".into();
+    job.progress.total.store(100, Ordering::Relaxed);
+    job.progress.done.store(28, Ordering::Relaxed);
+    d.frames(3);
+    let (_, label) = d.element("status.job.label");
+    assert!(label.contains("H.264 (software)") && label.contains("28%"), "{label}");
+    job.progress.done.store(100, Ordering::Relaxed);
+    *job.progress.status.lock().unwrap() = "Finishing file".into();
+    d.frames(3);
+    let (_, label) = d.element("status.job.label");
+    assert!(label.contains("Finishing file") && !label.contains('%'), "{label}");
+}

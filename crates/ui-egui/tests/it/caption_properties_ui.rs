@@ -80,3 +80,24 @@ fn properties_styles_only_the_selected_cues_at_different_times() {
     d.exec("edit.undo", json!({}));
     assert!(d.captions()[0]["styleOverrides"].is_null());
 }
+
+#[test]
+fn shortcut_edits_the_cue_at_playhead_not_an_old_selection() {
+    let mut d = Driver::open(demo_session(), builder());
+    let track = d.exec("captions.newTrack", json!({"name":"Captions"}))["track"].as_u64().unwrap();
+    let first = d.exec("captions.add", json!({"track":track,"seconds":0.0,"durationSeconds":1.0,"text":"old"}))["caption"].as_u64().unwrap();
+    let target = d.exec("captions.add", json!({"track":track,"seconds":2.0,"durationSeconds":1.0,"text":"current"}))["caption"].as_u64().unwrap();
+    d.exec("captions.select", json!({"captions":[first]}));
+    d.exec("playhead.set", json!({"seconds":2.5}));
+    d.ok("ui.key", json!({"key":"Cmd+Alt+Shift+C"}));
+    d.frames(3);
+    assert_eq!(d.harness.state().session.state.caption_selection[0].0, target);
+    assert_eq!(d.harness.state().session.playhead(), filmcraft_time::Tick::from_seconds_f64(2.5));
+    d.ok("ui.key", json!({"key":"End"}));
+    d.ok("ui.type", json!({"text":" edited"}));
+    d.ok("ui.key", json!({"key":"Escape"}));
+    d.frames(3);
+    let cues = d.captions();
+    assert_eq!(cues[0]["text"], "old");
+    assert_eq!(cues[1]["text"], "current edited");
+}

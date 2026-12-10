@@ -132,6 +132,7 @@ pub const COMMANDS: &[UiCommand] = &[
     uic!("textPanel.delete", "Delete", [], None),
     uic!("textPanel.rippleDelete", "Ripple Delete", [], None),
     uic!("textPanel.showProgramTranscript", "Show Program Transcript", [], None),
+    uic!("textPanel.editCaptionAtPlayhead", "Edit Caption at Playhead", ["Sequence", "Captions"], Some("Cmd+Alt+Shift+C")),
     uic!("mixer.showHideTracks", "Show/Hide Tracks…", [], None),
     uic!("mixer.meterInputOnly", "Meter Input(s) Only", [], None),
     uic!("graphics.beginTextEditing", "Begin Text Editing for a Graphic Layer", [], Some("Cmd+Alt+'")),
@@ -235,6 +236,7 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
         "mixer.showHideTracks" => Ok(crate::panels::mixer::open_show_hide_tracks(app, ctx)),
         "mixer.meterInputOnly" => crate::panels::mixer::set_meter_input_only(app, params),
         "graphics.beginTextEditing" => begin_text_editing(app),
+        "textPanel.editCaptionAtPlayhead" => crate::panels::text::edit_caption_at_playhead(app, ctx),
         "help.filmcraftHelp" => {
             crate::links::open(app, ctx, HELP_URL);
             Ok(json!({"url": HELP_URL}))

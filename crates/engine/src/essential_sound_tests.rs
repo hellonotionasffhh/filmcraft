@@ -231,6 +231,51 @@ fn presets_apply_save_and_delete() {
 }
 
 #[test]
+fn natural_voice_reduces_noise_without_leveling_quiet_and_loud_phrases() {
+    let secs = 8.0;
+    let clean = speech(secs, 0.29, |t| t % 2.0 >= 0.75);
+    let clean: Vec<_> = clean
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| if i / SR as usize / 2 % 2 == 0 { x * 0.28 } else { x })
+        .collect();
+    let mut rng = Rng(0x71dd_8c4c);
+    let input: Vec<_> = clean.iter().map(|x| x + rng.next() * 0.010).collect();
+    let (mut s, clips) = session_with(&[(input, 0.0)]);
+    let c = clips[0];
+    let dry = clip_out(&s, c);
+    s.execute("essentialSound.applyPreset", json!({"clips": [c.0], "type": "dialogue", "preset": "Podcast Voice"})).unwrap();
+    assert!(es_ids(&s, c).iter().any(|id| id == "dynamics"));
+    s.execute("essentialSound.applyPreset", json!({"clips": [c.0], "type": "dialogue", "preset": "Natural Voice"})).unwrap();
+    assert_eq!(es_ids(&s, c), ["denoise"]);
+    let item = item(&s, c);
+    assert_eq!(item.gain_db, 0.0);
+    assert!(!item.essential.as_ref().unwrap().loudness.enabled);
+    let wet = clip_out(&s, c);
+    let segment = |a: f64, b: f64| (a * SR as f64) as usize..(b * SR as f64) as usize;
+    let quiet = segment(4.95, 5.7);
+    let loud = segment(6.95, 7.7);
+    let pause = segment(6.3, 6.7);
+    let loss = |r: std::ops::Range<usize>| db(rms(&wet[0][r.clone()]) / rms(&dry[0][r]));
+    let quiet_loss = loss(quiet.clone());
+    let loud_loss = loss(loud);
+    let noise_loss = loss(pause);
+    assert!(noise_loss < -4.0, "noise reduction {noise_loss:.2} dB");
+    assert!(quiet_loss.abs() < 2.0 && loud_loss.abs() < 1.0, "quiet {quiet_loss:.2}, loud {loud_loss:.2} dB");
+    assert!((quiet_loss - loud_loss).abs() < 1.5, "loud/quiet contrast changed too far");
+    assert!(wet[0].iter().all(|x| x.is_finite()));
+
+    s.execute("essentialSound.set", json!({"clips": [c.0], "key": "repair.noise.amount", "value": 0.0})).unwrap();
+    let bypass = clip_out(&s, c);
+    let peak_error = dry[0][quiet.clone()]
+        .iter()
+        .zip(&bypass[0][quiet])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(peak_error < 1e-4, "zero strength must be dry: {peak_error}");
+}
+
+#[test]
 fn crisp_voice_preserves_dialogue_level_while_increasing_presence() {
     let input = add(&tone(2.0, 260.0, 0.16), &tone(2.0, 4000.0, 0.018));
     let (mut s, clips) = session_with(&[(input, 0.0)]);

@@ -62,7 +62,43 @@ pub fn is_open(ctx: &egui::Context) -> bool {
     ctx.data(|m| m.get_temp::<Option<Draft>>(draft_id())).flatten().is_some()
 }
 
+fn show_premiere_report(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some((path, entries)) = &app.ui.premiere_xml_report else { return };
+    let mut open = true;
+    let mut close = false;
+    egui::Window::new(tl!("Premiere XML Translation Report"))
+        .id(egui::Id::unique("premiere-xml-report"))
+        .open(&mut open)
+        .collapsible(false)
+        .default_width(460.0)
+        .centered(ctx)
+        .show(ctx, |ui| {
+            ui.label(tl!("XML exported. Review these notes before importing it into Premiere."));
+            ui.add(egui::Label::new(path).selectable(true).wrap());
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for (i, entry) in entries.iter().enumerate() {
+                    let shown = ui.add(egui::Label::new(entry).selectable(true).wrap());
+                    app.auto.add(&format!("premiereXml.report.entry.{i}"), shown.rect, entry);
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(tl!("Copy report")).clicked() {
+                    ctx.copy_text(format!("{path}\n\n{}", entries.join("\n")));
+                }
+                let done = ui.button(tl!("Done"));
+                app.auto.add("premiereXml.report.done", done.rect, "Done");
+                close |= done.clicked();
+            });
+        });
+    if !open || close || crate::widgets::escape_closes(ctx) {
+        app.ui.premiere_xml_report = None;
+    }
+}
+
 pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    show_premiere_report(app, ctx);
     let Some(Some(mut d)) = ctx.data(|m| m.get_temp::<Option<Draft>>(draft_id())) else { return };
     crate::widgets::revert_drag_on_escape(ctx, egui::Id::unique("interchange-export-before-drag"), &mut d);
     let p = if d.omf { "omfExport" } else { "aafExport" };

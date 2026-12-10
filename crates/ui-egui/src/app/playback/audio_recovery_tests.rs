@@ -509,3 +509,25 @@ fn playback_gives_the_scrub_device_back_before_it_opens_its_stream() {
     assert!(!app.scrub.is_open(), "the scrub stream counts as closed");
     app.stop();
 }
+
+#[test]
+fn source_playback_releases_the_scrub_device_before_its_own_stream_starts() {
+    let mut session = Session::default();
+    session.execute("file.openDemoProject", json!({})).unwrap();
+    let seq = session.state.active_sequence.unwrap();
+    session.execute("source.open", json!({"item":seq.0})).unwrap();
+    session.prefs.audio.scrub_audio = true;
+    let mut app = FilmcraftApp::new(session);
+    let log = ScrubLog::default();
+    app.scrub_out = Some(Box::new(RecordingScrubOut(log.clone())));
+    app.audio = Some(Box::new(LoggedDevice(log.events.clone())));
+    app.scrub_tick(0.0, true);
+    app.session.set_playhead(Tick::from_seconds_f64(2.0));
+    assert!(app.scrub_tick(0.02, true));
+
+    app.play_source().unwrap();
+    let events = log.events.lock().unwrap();
+    let at = |event| events.iter().position(|value| *value == event).unwrap_or_else(|| panic!("missing {event}: {events:?}"));
+    assert!(at("scrub play") < at("scrub release") && at("scrub release") < at("playback start"), "{events:?}");
+    assert!(!app.scrub.is_open());
+}

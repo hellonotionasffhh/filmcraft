@@ -37,6 +37,30 @@ fn es(d: &mut Driver, clip: u64) -> Value {
 }
 
 #[test]
+fn natural_voice_quick_action_uses_only_adjustable_noise_reduction() {
+    let mut d = Driver::demo();
+    d.ok("ui.set", json!({"workspace": "Audio"}));
+    let seq = d.exec("sequence.inspect", json!({}));
+    let clip = seq["audio"][0]["items"][0]["clip"].as_u64().unwrap();
+    d.exec("timeline.select", json!({"clips": [clip]}));
+    d.frames(3);
+    d.click("essentialSound.tab.Browse");
+    d.frames(2);
+    d.click("essentialSound.quick.naturalVoice");
+    d.frames(3);
+    let state = es(&mut d, clip);
+    assert_eq!(state["settings"]["preset"], "Natural Voice");
+    assert_eq!(state["settings"]["loudness"]["enabled"], false);
+    assert_eq!(state["settings"]["repair"]["noise"]["amount"], 2.5);
+    let effects = state["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0]["effect"], "denoise");
+    let before = state["settings"]["repair"]["noise"]["amount"].as_f64().unwrap();
+    d.drag_x("essentialSound.repair.noise.amount", 0.3, 0.7, 5);
+    assert!(es(&mut d, clip)["settings"]["repair"]["noise"]["amount"].as_f64().unwrap() > before);
+}
+
+#[test]
 fn essential_sound_panel_by_id_and_by_drag() {
     let mut d = Driver::demo();
     d.ok("ui.set", json!({"workspace": "Audio"}));

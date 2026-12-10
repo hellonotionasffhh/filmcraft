@@ -114,14 +114,26 @@ pub(crate) fn write_output(settings: &ExportSettings, path: &str, data: Vec<u8>)
     Ok(n)
 }
 
+/// A finishing MP4 can shift all media on disk using many bounded reads and writes. The
+/// exporter supplies the scoped cancel flag for that operation; other writers are unaffected.
+/// Do not use Interrupted: std's read_exact/write_all transparently retry it.
+fn check_container_cancel() -> std::io::Result<()> {
+    if filmcraft_media::cancel::cancelled() {
+        return Err(std::io::Error::other("export cancelled during container I/O"));
+    }
+    Ok(())
+}
+
 impl Write for Out {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        check_container_cancel()?;
         match self {
             Out::File(w) => w.write(buf),
             Out::Mem(w) => w.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
+        check_container_cancel()?;
         match self {
             Out::File(w) => w.flush(),
             Out::Mem(w) => w.flush(),
@@ -131,6 +143,7 @@ impl Write for Out {
 
 impl std::io::Seek for Out {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        check_container_cancel()?;
         match self {
             Out::File(w) => w.seek(pos),
             Out::Mem(w) => w.seek(pos),
@@ -140,6 +153,7 @@ impl std::io::Seek for Out {
 
 impl std::io::Read for Out {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        check_container_cancel()?;
         match self {
             Out::File(w) => {
                 // Fast-start muxing reads media back to shift it in place. Commit buffered
@@ -188,5 +202,34 @@ mod tests {
         assert!(write_output(&settings, &path_str, b"gif".to_vec()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn cancellation_interrupts_container_relocation_io_without_retrying() {
+        let mut out = Out::Mem(std::io::Cursor::new(vec![17; 80]));
+        let cancel = Arc::new(AtomicBool::new(false));
+        filmcraft_media::cancel::with_cancel(&cancel, || {
+            let mut page = [0; 16];
+            out.read_exact(&mut page).unwrap();
+            out.seek(SeekFrom::Start(22)).unwrap();
+            out.write_all(&[42; 16]).unwrap();
+            cancel.store(true, Ordering::Relaxed);
+            assert_eq!(out.read_exact(&mut page).unwrap_err().kind(), std::io::ErrorKind::Other);
+            assert_eq!(out.seek(SeekFrom::Start(50)).unwrap_err().kind(), std::io::ErrorKind::Other);
+            assert_eq!(out.write_all(&[73; 16]).unwrap_err().kind(), std::io::ErrorKind::Other);
+            assert_eq!(out.flush().unwrap_err().kind(), std::io::ErrorKind::Other);
+        });
+        out.seek(SeekFrom::Start(22)).unwrap();
+        let mut page = [0; 32];
+        out.read_exact(&mut page).unwrap();
+        assert_eq!(&page[..16], &[42; 16]);
+        assert_eq!(&page[16..], &[17; 16]);
     }
 }

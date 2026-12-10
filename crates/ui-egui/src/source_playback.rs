@@ -133,6 +133,7 @@ impl FilmcraftApp {
         }
         let Some(item) = self.source_playback.item else { return };
         let Some(view) = source_view(&self.session, item) else { return };
+        self.release_scrub_output();
         let Some(audio) = self.audio.as_mut() else { return };
 
         let sr = audio.sample_rate();

@@ -86,9 +86,24 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-reference-loudness"),true));
         }
     });
-    if quick.add_enabled(items.len()==1,egui::Button::new("Separate audio…")).on_hover_text("Create separate WAV tracks offline without changing the original clip.").clicked(){
-        ui.data_mut(|d|d.insert_temp(egui::Id::unique("personal-stem-dialog"),true));
-    }
+    quick.horizontal(|ui| {
+        let natural = ui
+            .add_enabled(!items.is_empty(), egui::Button::new("Natural voice"))
+            .on_hover_text("Reduce background noise offline without compression or Auto-Match. Adjust strength under Repair → Reduce Noise.");
+        cx.auto.add("essentialSound.quick.naturalVoice", natural.rect, "Natural voice");
+        if natural.clicked() {
+            cx.run("essentialSound.applyPreset", json!({"type":"dialogue", "preset":"Natural Voice"}));
+            new_tab = Some("Edit".into());
+            cx.run("ui.twirl", json!({"key": "essentialSound:Repair", "open": true}));
+        }
+        if ui
+            .add_enabled(items.len() == 1, egui::Button::new("Separate audio…"))
+            .on_hover_text("Create separate WAV tracks offline without changing the original clip.")
+            .clicked()
+        {
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("personal-stem-dialog"), true));
+        }
+    });
     let body = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 85.0), rect.max);
     if tab == "Browse" {
         browse(ui, &mut cx, body, &presets, &items);

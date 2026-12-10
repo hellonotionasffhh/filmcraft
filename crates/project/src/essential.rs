@@ -671,6 +671,12 @@ pub fn builtin_presets() -> Vec<Preset> {
             s.repair.dehum = Slot::at(5.0);
             s.clarity.dynamics = Slot::at(3.0);
         }),
+        mk(Dialogue, "Natural Voice", &|s| {
+            // Moderate spectral cleanup (25% of the 40 dB range).
+            // Do not add leveling, EQ, compression, or make-up gain.
+            s.repair.noise = Slot::at(2.5);
+            s.loudness.enabled = false;
+        }),
         mk(Dialogue, "Crisp Voice", &|s| {
             // Presence, not another round of broadband compression. Separately
             // enable Repair → Reduce Noise when the recording actually needs it.

@@ -292,6 +292,9 @@ impl Exporter {
         }
         settings.validate()?;
         let q = project.sequence(seq).ok_or(ExportError::NoSequence)?;
+        if !settings.part_of_batch {
+            progress.set_status(format!("Preparing {} encoder", settings.video_format().label()));
+        }
         // HDR sequences export HDR (H.264 / ProRes / DNxHR / APV, and H.265 where a registered encoder
         // writes Main 10) unless SDR is asked for; elsewhere H.265 is tone-mapped 8-bit SDR
         let pipe = q.settings.color;
@@ -314,10 +317,6 @@ impl Exporter {
         let pipe = Arc::new(Pipeline::new(project.clone(), seq, &settings, hdr_out)?);
         let (f0, f1) = frame_span(pipe.rate, range);
         let nframes = (f1 - f0) as u64;
-        if !settings.part_of_batch {
-            progress.total.store(nframes * if two_pass { 2 } else { 1 }, Ordering::Relaxed);
-            progress.set_status(format!("Exporting {} frames ({})", nframes, settings.format.label()));
-        }
         let (venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
         log::info!("{} export: {} encoder", settings.video_format().label(), venc.hardware().unwrap_or("software"));
         let warnings: Vec<String> = software_fallback(&settings, venc.as_ref(), declined).into_iter().collect();
@@ -336,6 +335,14 @@ impl Exporter {
             _ => None,
         };
         let measured = !settings.effects.loudness.enabled || audio.is_none();
+        if !settings.part_of_batch {
+            progress.set_status(if measured {
+                Self::video_status(&settings, venc.as_ref(), two_pass)
+            } else {
+                "Measuring loudness".into()
+            });
+            progress.total.store(nframes * if two_pass { 2 } else { 1 }, Ordering::Relaxed);
+        }
         Ok(Self {
             pipe,
             f0,
@@ -510,6 +517,16 @@ impl Exporter {
         Ok(())
     }
 
+    fn video_status(settings: &ExportSettings, venc: &dyn VideoEncoder, first_pass: bool) -> String {
+        if first_pass {
+            return "Analyzing video (pass 1 of 2)".into();
+        }
+        let encoder = venc.hardware().unwrap_or("software");
+        let codec = settings.video_format().label();
+        let pass = if matches!(&settings.h264_pass, H264Pass::Second(_)) { " (pass 2 of 2)" } else { "" };
+        format!("Rendering and encoding{pass} · {codec} ({encoder})")
+    }
+
     /// Render, encode and mux the next batch (or finish the file).
     pub fn step(&mut self, sources: &dyn SourceProvider, progress: &Progress) -> Result<Step> {
         if progress.cancel.load(Ordering::Relaxed) {
@@ -530,7 +547,7 @@ impl Exporter {
             *progress.loudness.lock().unwrap_or_else(|e| e.into_inner()) = a.loudness;
             self.measured = true;
             if !self.settings.part_of_batch {
-                progress.set_status(format!("Exporting {} frames ({})", self.frames(), self.settings.format.label()));
+                progress.set_status(Self::video_status(&self.settings, self.venc.as_ref(), self.first_pass));
             }
             return Ok(Step::Progress);
         }
@@ -547,7 +564,13 @@ impl Exporter {
             self.venc = make_venc(&self.settings, self.pipe.w, self.pipe.h, self.pipe.rate)?.0;
             self.first_pass = false;
             self.next = self.f0;
+            if !self.settings.part_of_batch {
+                progress.set_status(Self::video_status(&self.settings, self.venc.as_ref(), false));
+            }
             return Ok(Step::Progress);
+        }
+        if !self.settings.part_of_batch {
+            progress.set_status("Finishing file");
         }
         let finishing = web_time::Instant::now();
         let mixed = filmcraft_media::cancel::with_cancel(&progress.cancel, || self.audio.as_mut().and_then(|a| a.rest(sources)));
@@ -578,8 +601,11 @@ impl Exporter {
                 let mux = self.mux.take().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
                 // Upload services and progressive players need the MP4 metadata before media.
                 // The muxer relocates data in bounded chunks and adjusts every sample offset.
-                let w = if self.brand == Brand::Mp4 { mux.finish_faststart() } else { mux.finish() }.map_err(|e| ExportError::Io(e.to_string()))?;
+                let finished = filmcraft_media::cancel::with_cancel(&progress.cancel, || {
+                    if self.brand == Brand::Mp4 { mux.finish_faststart() } else { mux.finish() }
+                });
                 check_cancel(&progress.cancel)?;
+                let w = finished.map_err(|e| ExportError::Io(e.to_string()))?;
                 (w.finish(&self.settings)?, Vec::new())
             }
         };

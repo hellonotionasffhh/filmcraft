@@ -15,7 +15,7 @@ impl FilmcraftApp {
                     .iter()
                     .chain(filmcraft_media::AUDIO_EXTENSIONS)
                     .chain(filmcraft_media::STILL_EXTENSIONS)
-                    .chain(&["srt", "vtt", "scc", "edl", "xml", "fcpxml", "otio", "aaf", "omf", "prfpset", "fcproj"])
+                    .chain(&["srt", "vtt", "scc", "edl", "xml", "fcpxml", "otio", "aaf", "omf", "prfpset", "prproj", "fcproj"])
                     .copied()
                     .collect();
                 let bin = params.get("bin").cloned();
@@ -113,7 +113,15 @@ impl FilmcraftApp {
             p.insert("path".into(), json!(path));
             let r = app.session.execute(&id, Value::Object(p)).map_err(|e| e.to_string());
             app.ui.status = match &r {
-                Ok(_) => tlf!("Exported {path}", path),
+                Ok(result) => {
+                    if id == "file.exportFcp7Xml" {
+                        app.ui.premiere_xml_report = result["report"].as_array().and_then(|entries| {
+                            let entries: Vec<_> = entries.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                            (!entries.is_empty()).then(|| (path.clone(), entries))
+                        });
+                    }
+                    tlf!("Exported {path}", path)
+                }
                 Err(e) => e.clone(),
             };
             r

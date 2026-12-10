@@ -792,56 +792,117 @@ fn boxes_for_gauss(sigma: f32, n: usize) -> Vec<usize> {
 }
 
 fn box_rows(px: &mut [f32], w: usize, r: usize, repeat: bool) {
-    if r == 0 {
+    if r == 0 || w == 0 {
         return;
     }
     let ctx = filmcraft_media::cancel::Context::current();
+    let inv = 1.0 / (2 * r + 1) as f32;
     px.par_chunks_mut(w * 4).for_each_init(
-        || vec![0f32; w * 4],
+        || vec![[0.0f32; 4]; w],
         |tmp, row| {
             if crate::cancelled_in(&ctx) {
                 return;
             }
+            let row = row.as_chunks_mut::<4>().0;
             tmp.copy_from_slice(row);
-            let inv = 1.0 / (2 * r + 1) as f32;
-            let fetch = |i: isize| -> usize { if repeat { i.clamp(0, w as isize - 1) as usize } else { i as usize } };
             let mut acc = [0f32; 4];
+            let fetch = |i: isize| -> Option<&[f32; 4]> { if repeat { Some(&tmp[i.clamp(0, w as isize - 1) as usize]) } else { tmp.get(i as usize) } };
             for i in -(r as isize)..=(r as isize) {
-                if repeat || (i >= 0 && (i as usize) < w) {
-                    let j = fetch(i);
+                if let Some(p) = fetch(i) {
                     for k in 0..4 {
-                        acc[k] += tmp[j * 4 + k];
+                        acc[k] += p[k];
                     }
                 }
             }
-            for x in 0..w {
-                for k in 0..4 {
-                    row[x * 4 + k] = acc[k] * inv;
-                }
-                let out_i = x as isize - r as isize;
-                let in_i = x as isize + r as isize + 1;
-                if repeat || out_i >= 0 {
-                    let j = fetch(out_i);
+            // Only edge pixels need a clamp/bounds decision per tap. The center consumes
+            // three aligned spans and keeps the same subtract-then-add rounding as the edges.
+            let left = r.min(w);
+            let end = w.saturating_sub(r + 1).max(left);
+            let (left_edge, rest) = row.split_at_mut(left);
+            let (center, right_edge) = rest.split_at_mut(end - left);
+            let edge = |row: &mut [[f32; 4]], start: usize, acc: &mut [f32; 4]| {
+                for (i, out) in row.iter_mut().enumerate() {
+                    let x = (i + start) as isize;
                     for k in 0..4 {
-                        acc[k] -= tmp[j * 4 + k];
+                        out[k] = acc[k] * inv;
+                    }
+                    if let Some(p) = fetch(x - r as isize) {
+                        for k in 0..4 {
+                            acc[k] -= p[k];
+                        }
+                    }
+                    if let Some(p) = fetch(x + r as isize + 1) {
+                        for k in 0..4 {
+                            acc[k] += p[k];
+                        }
                     }
                 }
-                if repeat || (in_i as usize) < w {
-                    let j = fetch(in_i);
+            };
+            edge(left_edge, 0, &mut acc);
+            if !center.is_empty() {
+                let len = center.len();
+                for ((out, gone), arrives) in center.iter_mut().zip(&tmp[..len]).zip(&tmp[left + r + 1..left + r + 1 + len]) {
                     for k in 0..4 {
-                        acc[k] += tmp[j * 4 + k];
+                        out[k] = acc[k] * inv;
+                        acc[k] = (acc[k] - gone[k]) + arrives[k];
                     }
                 }
             }
+            edge(right_edge, end, &mut acc);
         },
     );
 }
 
-fn transpose(img: &Image) -> Image {
+#[test]
+fn box_interior_and_edge_match_scalar_blur_rounding() {
+    for (w, h, r) in [(1, 7, 2), (4, 9, 1), (5, 4, 3), (79, 11, 6), (173, 49, 5)] {
+        for repeat in [false, true] {
+            let mut actual = (0..w * h * 4).map(|i| ((i * 257) % 1009) as f32 / 97.0 - 2.0).collect::<Vec<_>>();
+            let input = actual.clone();
+            box_rows(&mut actual, w, r, repeat);
+            let mut oracle = Vec::new();
+            let inv = 1.0 / (2 * r + 1) as f32;
+            for row in input.chunks_exact(w * 4) {
+                let read = |i: isize, k| {
+                    if repeat { Some(row[i.clamp(0, w as isize - 1) as usize * 4 + k]) } else { (0..w as isize).contains(&i).then(|| row[i as usize * 4 + k]) }
+                };
+                let r = r as isize;
+                let mut acc = [0.0f32; 4];
+                for i in -r..=r {
+                    for (k, s) in acc.iter_mut().enumerate() {
+                        if let Some(p) = read(i, k) {
+                            *s += p;
+                        }
+                    }
+                }
+                for x in 0..w as isize {
+                    oracle.extend(acc.map(|s| s * inv));
+                    for (k, s) in acc.iter_mut().enumerate() {
+                        if let Some(p) = read(x - r, k) {
+                            *s -= p;
+                        }
+                        if let Some(p) = read(x + r + 1, k) {
+                            *s += p;
+                        }
+                    }
+                }
+            }
+            assert_eq!(actual.iter().map(|p| p.to_bits()).collect::<Vec<_>>(), oracle.iter().map(|p| p.to_bits()).collect::<Vec<_>>());
+        }
+    }
+}
+
+fn transpose_into(img: &Image, out: &mut Image) {
     let (w, h) = (img.w, img.h);
-    let mut out = Image::new(h, w);
+    if w == 0 || h == 0 || (out.w, out.h) != (h, w) {
+        return;
+    }
+    let ctx = filmcraft_media::cancel::Context::current();
     const B: usize = 32;
     out.px.par_chunks_mut(h * 4 * B).enumerate().for_each(|(bi, chunk)| {
+        if crate::cancelled_in(&ctx) {
+            return;
+        }
         let x0 = bi * B;
         let rows = chunk.len() / (h * 4);
         for y in 0..h {
@@ -853,7 +914,6 @@ fn transpose(img: &Image) -> Image {
             }
         }
     });
-    out
 }
 
 /// Gaussian blur via 3 box passes per axis (O(1) per pixel for any radius).
@@ -880,7 +940,8 @@ pub(crate) fn box_blur(img: &mut Image, rx: &[u32], ry: &[u32], repeat_edge: boo
         box_rows(&mut img.px, img.w, *r as usize, repeat_edge);
     }
     if !ry.is_empty() && !filmcraft_media::cancel::cancelled() {
-        let mut t = transpose(img);
+        let mut t = Image::new(img.h, img.w);
+        transpose_into(img, &mut t);
         for r in ry {
             if filmcraft_media::cancel::cancelled() {
                 return;
@@ -888,7 +949,7 @@ pub(crate) fn box_blur(img: &mut Image, rx: &[u32], ry: &[u32], repeat_edge: boo
             box_rows(&mut t.px, t.w, *r as usize, repeat_edge);
         }
         if !filmcraft_media::cancel::cancelled() {
-            *img = transpose(&t);
+            transpose_into(&t, img);
         }
     }
 }

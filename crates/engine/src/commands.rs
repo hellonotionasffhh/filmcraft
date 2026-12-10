@@ -2066,7 +2066,7 @@ fn build() -> Vec<CommandSpec> {
             q["format"] = json!("edl");
             crate::interchange::export(s, &q)
         }),
-        cmd!("file.exportFcp7Xml", "Final Cut Pro XML…", ["File", "Export"], None, r#"{"path":str}"#, has_seq, |s, p| {
+        cmd!("file.exportFcp7Xml", "Final Cut Pro XML (Premiere)…", ["File", "Export"], None, r#"{"path":str}"#, has_seq, |s, p| {
             let mut q = p.clone();
             q["format"] = json!("xml");
             crate::interchange::export(s, &q)
@@ -5578,6 +5578,7 @@ fn name_project(p: &mut filmcraft_project::Project, name: String) {
 }
 
 fn write_project(s: &mut Session, path: &str, adopt: bool) -> Result<Value> {
+    crate::interchange::protect_premiere_source(path)?;
     let t0 = web_time::Instant::now();
     // Save As renames the project after its new file (not an edit: no undo step, not dirty).
     if adopt

@@ -230,8 +230,23 @@ fn export_here(project: &Arc<Project>, seq: ItemId, settings: &ExportSettings, s
                 }
                 let end = (f + batch).min(f1);
                 if let Some(enc) = gif.as_mut() {
-                    let frames: Vec<Vec<u8>> = (f..end).into_par_iter().map(|fi| pipe.frame(fi, sources).0).collect();
-                    for (fi, mut rgba) in (f..end).zip(frames) {
+                    let frames: Result<Vec<Vec<u8>>> = (f..end)
+                        .into_par_iter()
+                        .map(|fi| {
+                            if cancelled() {
+                                return Err(ExportError::Cancelled);
+                            }
+                            let rgba = filmcraft_media::cancel::with_cancel(&progress.cancel, || pipe.frame(fi, sources).0);
+                            if cancelled() {
+                                return Err(ExportError::Cancelled);
+                            }
+                            Ok(rgba)
+                        })
+                        .collect();
+                    for (fi, mut rgba) in (f..end).zip(frames?) {
+                        if cancelled() {
+                            return Err(ExportError::Cancelled);
+                        }
                         // GIF89a has one transparent palette index, not partial alpha. Decide
                         // coverage before quantization and keep the straight colour of visible pixels.
                         if settings.keeps_alpha() {
@@ -251,15 +266,17 @@ fn export_here(project: &Arc<Project>, seq: ItemId, settings: &ExportSettings, s
                     let written: Vec<Result<u64>> = (f..end)
                         .into_par_iter()
                         .map(|fi| {
-                            let data = encode_still_with(
-                                settings.format,
-                                pipe.frame(fi, sources).0,
-                                w,
-                                h,
-                                settings.alpha,
-                                settings.quality,
-                                settings.exr_compression,
-                            )?;
+                            if cancelled() {
+                                return Err(ExportError::Cancelled);
+                            }
+                            let rgba = filmcraft_media::cancel::with_cancel(&progress.cancel, || pipe.frame(fi, sources).0);
+                            if cancelled() {
+                                return Err(ExportError::Cancelled);
+                            }
+                            let data = encode_still_with(settings.format, rgba, w, h, settings.alpha, settings.quality, settings.exr_compression)?;
+                            if cancelled() {
+                                return Err(ExportError::Cancelled);
+                            }
                             write_output(settings, &pcm::image_sequence_path(&settings.path, (fi - f0) as u64, count), data)
                         })
                         .collect();
@@ -269,6 +286,9 @@ fn export_here(project: &Arc<Project>, seq: ItemId, settings: &ExportSettings, s
                 }
                 progress.done.fetch_add((end - f) as u64, Ordering::Relaxed);
                 f = end;
+            }
+            if cancelled() {
+                return Err(ExportError::Cancelled);
             }
             if let Some(enc) = gif {
                 let buf = gif_buf.clone();

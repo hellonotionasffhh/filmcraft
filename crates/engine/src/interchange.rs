@@ -92,6 +92,16 @@ pub fn import(s: &mut Session, path: &str, bytes: &[u8], format: Format, bin: Op
 pub fn is_premiere(path:&str)->bool{
     std::path::Path::new(path).extension().is_some_and(|e|e.eq_ignore_ascii_case("prproj"))
 }
+/// A native Premiere project is a read-only source, never an output file.
+pub(crate) fn protect_premiere_source(path: &str) -> Result<()> {
+    if is_premiere(path) {
+        return Err(EngineError::Other(
+            "Premiere projects (.prproj) are read-only in FilmCraft. Save the working project as .fcproj, or export Final Cut Pro XML (.xml) for Premiere.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn import_premiere(s:&mut Session,path:&str,bytes:&[u8],bin:Option<BinId>,open:bool)->Result<Value>{
     let p=std::path::Path::new(path);
     let document=std::path::absolute(p).unwrap_or_else(|_|p.to_path_buf());
@@ -214,6 +224,7 @@ pub fn export(s: &mut Session, p: &Value) -> Result<Value> {
         })?,
     };
     let path = p.get("path").and_then(Value::as_str).ok_or_else(|| EngineError::Other("need `path`".into()))?.to_string();
+    protect_premiere_source(&path)?;
     let seq = p.get("sequence").and_then(Value::as_u64).map(ItemId).or(s.state.active_sequence).ok_or(EngineError::NoSequence)?;
     let opts = ExportOptions {
         relative_to: std::path::Path::new(&path).parent().map(|d| d.to_string_lossy().to_string()),
@@ -272,6 +283,23 @@ mod embedded_audio_tests {
         assert_eq!(stored["/files/cut Audio.wav"], b"first");
         assert_eq!(stored["/files/cut Audio (2).wav"], b"second");
         assert_eq!(stored["/files/cut Audio (3).wav"], b"new audio");
+    }
+
+    #[test]
+    fn premiere_xml_handoff_never_overwrites_native_premiere_project() {
+        let files = Arc::new(VirtualFiles::default());
+        let source = "/files/Original.PRPROJ";
+        files.0.lock().unwrap().insert(source.into(), b"original Premiere document".to_vec());
+        let mut session = Session::new(files.clone());
+        session.execute("file.newSequence", serde_json::json!({"name":"Cuts"})).unwrap();
+        for command in ["file.saveAs", "file.saveCopy", "file.exportFcp7Xml", "file.exportInterchange"] {
+            let error = session.execute(command, serde_json::json!({"path": source})).unwrap_err();
+            assert!(error.to_string().contains("read-only in FilmCraft"), "{command}: {error}");
+            assert_eq!(files.0.lock().unwrap()[source], b"original Premiere document");
+        }
+        assert!(session.path.is_none(), "a rejected Save As must not adopt the Premiere file");
+        session.execute("file.exportFcp7Xml", serde_json::json!({"path":"/files/Cuts.xml"})).unwrap();
+        assert!(std::str::from_utf8(&files.0.lock().unwrap()["/files/Cuts.xml"]).unwrap().contains("<xmeml"));
     }
 
     #[test]

@@ -34,3 +34,7 @@ mod scrub_stream_ui;
 mod timeline_scroll_ui;
 #[path = "it/export_ui.rs"]
 mod export_ui;
+#[path = "it/essential_sound_ui.rs"]
+mod essential_sound_ui;
+#[path = "it/export_menu_ui.rs"]
+mod export_menu_ui;

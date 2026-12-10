@@ -317,6 +317,15 @@ fn cancellation_during_a_frame_reaches_media_and_discards_the_batch() {
         assert!(sources.reached_decoder.load(Ordering::Relaxed), "a frame worker must see the live cancel flag");
         assert_eq!(progress.done.load(Ordering::Relaxed), 0);
         assert!(!std::path::Path::new(&settings.path).exists(), "a cancelled render must not commit an export");
+        // Raster-only exports have a separate batching path, but must pass the same live token.
+        let (project, sequence, map) = crate::tests::project();
+        let settings = ExportSettings { format: Format::Gif, path: tmp("cancel-during-render.gif"), include_audio: false, ..Default::default() };
+        let progress = Progress::default();
+        let sources = StopInRead { source: &map, cancel: &progress.cancel, reached_decoder: AtomicBool::new(false) };
+        assert!(matches!(export(&project, sequence, &settings, &sources, &progress), Err(ExportError::Cancelled)));
+        assert!(sources.reached_decoder.load(Ordering::Relaxed), "GIF frame workers see the live cancellation too");
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0);
+        assert!(!std::path::Path::new(&settings.path).exists());
     });
 }
 

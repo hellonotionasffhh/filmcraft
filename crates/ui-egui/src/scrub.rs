@@ -54,6 +54,7 @@ struct Grain {
     cursor: i64,
     left: i64,
     total: i64,
+    retired: bool,
 }
 
 #[derive(Default)]
@@ -70,8 +71,15 @@ impl ScrubAudio {
         self.open
     }
 
-    /// The output device was stopped under the stream: the next grain reopens it.
+    /// Silence this generation immediately even if the backend's stream stays warm or is still
+    /// opening. A late callback must not consume a new grain from the same shared cursor.
     pub(crate) fn device_stopped(&mut self) {
+        if Arc::strong_count(&self.grain) > 1 {
+            self.grain.lock().unwrap_or_else(PoisonError::into_inner).retired = true;
+            self.grain = Arc::default();
+        } else {
+            *self.grain.lock().unwrap_or_else(PoisonError::into_inner) = Grain::default();
+        }
         self.open = false;
     }
 }
@@ -90,12 +98,11 @@ impl FilmcraftApp {
     pub fn scrub_tick(&mut self, now: f64, down: bool) -> bool {
         let ph = self.session.playhead();
         let prev = self.scrub.last_tick.replace(ph);
-        if self.playback.playing || self.source_playback.clock.playing {
-            // playback (Program or Source) owns the playback output: it stopped the scrub stream
-            // when it started, and the scrub must not stop it when the button is released. The
-            // scrub's own output (a separate device) is closed here (#2633).
+        if self.transport_running() || self.playback.tts_preview {
+            // Program, Source and voice previews own the output. Do not reopen scrub on a mouse
+            // press that also coincides with a programmatic playhead update.
             if self.scrub.open {
-                self.scrub.open = false;
+                self.scrub.device_stopped();
                 if let Some(out) = self.scrub_out.as_mut() {
                     out.stop();
                 }
@@ -112,7 +119,7 @@ impl FilmcraftApp {
             } else if let Some(a) = self.audio.as_mut() {
                 a.stop();
             }
-            self.scrub.open = false;
+            self.scrub.device_stopped();
         }
         self.scrub.open
     }
@@ -130,7 +137,7 @@ impl FilmcraftApp {
         let total = ((GRAIN_S * sr as f64) as i64).max(1);
         {
             let mut g = self.scrub.grain.lock().unwrap_or_else(PoisonError::into_inner);
-            *g = Grain { cursor: at.to_units_floor(sr as i64), left: total, total };
+            *g = Grain { cursor: at.to_units_floor(sr as i64), left: total, total, retired: false };
         }
         self.scrub.last_move = now;
         if self.scrub.open {
@@ -160,7 +167,7 @@ fn grain_fill(mut mix: impl FnMut(i64, &mut [f32], usize) + Send + 'static, grai
         let (g, take) = {
             let mut g = grain.lock().unwrap_or_else(PoisonError::into_inner);
             let now = *g;
-            let take = g.left.clamp(0, n);
+            let take = if g.retired { 0 } else { g.left.clamp(0, n) };
             g.cursor = g.cursor.saturating_add(take);
             g.left -= take;
             (now, take)
@@ -177,6 +184,11 @@ fn grain_fill(mut mix: impl FnMut(i64, &mut [f32], usize) + Send + 'static, grai
             let gain = (pos.min(g.total - 1 - pos) as f32 / ramp as f32).clamp(0.0, 1.0);
             frame.iter_mut().for_each(|s| *s *= gain);
         }
+        // Decoding may overlap a handoff to normal playback. Suppress even the block that had
+        // already reserved samples before the handoff instead of letting the old voice leak.
+        if grain.lock().unwrap_or_else(PoisonError::into_inner).retired {
+            part.fill(0.0);
+        }
     })
 }
 
@@ -192,7 +204,7 @@ mod tests {
 
     #[test]
     fn a_grain_plays_once_from_its_cursor_then_silence() {
-        let grain = Arc::new(Mutex::new(Grain { cursor: 1000, left: 300, total: 300 }));
+        let grain = Arc::new(Mutex::new(Grain { cursor: 1000, left: 300, total: 300, retired: false }));
         let starts = Arc::new(Mutex::new(Vec::new()));
         let seen = starts.clone();
         let mix = move |c: i64, b: &mut [f32], _: usize| {
@@ -210,9 +222,36 @@ mod tests {
         assert!(b[44 * 2..].iter().all(|s| *s == 0.0), "then silence");
         assert!(c.iter().all(|s| *s == 0.0));
         // a new move re-aims it
-        *grain.lock().unwrap() = Grain { cursor: 5000, left: 300, total: 300 };
+        *grain.lock().unwrap() = Grain { cursor: 5000, left: 300, total: 300, retired: false };
         run(&mut fill, 256);
         assert_eq!(starts.lock().unwrap().last(), Some(&5000));
+    }
+
+    #[test]
+    fn transport_handoff_zeroes_queued_scrub_including_an_in_flight_decode() {
+        let mut scrub = ScrubAudio::default();
+        *scrub.grain.lock().unwrap() = Grain { cursor: 1000, left: 300, total: 300, retired: false };
+        scrub.open = true;
+        let (started, mixing) = std::sync::mpsc::channel();
+        let (resume, done) = std::sync::mpsc::channel();
+        let mut old = grain_fill(move |_, b, _| {
+            started.send(()).unwrap();
+            done.recv().unwrap();
+            b.fill(0.75);
+        }, scrub.grain.clone(), 10);
+        let thread = std::thread::spawn(move || {
+            let rendered = run(&mut old, 256);
+            (rendered, old)
+        });
+        mixing.recv().unwrap();
+        scrub.device_stopped();
+        *scrub.grain.lock().unwrap() = Grain { cursor: 5000, left: 300, total: 300, retired: false };
+        resume.send(()).unwrap();
+        let (old_block, mut old) = thread.join().unwrap();
+        assert!(old_block.iter().all(|s| *s == 0.0), "stale decode is muted");
+        assert!(run(&mut old, 256).iter().all(|s| *s == 0.0), "late callback can't read new generation");
+        let mut fresh = grain_fill(|_, b, _| b.fill(0.25), scrub.grain.clone(), 10);
+        assert_eq!(run(&mut fresh, 256)[64], 0.25, "new scrub is still audible");
     }
 
     type Fill = Box<dyn FnMut(&mut [f32], usize) + Send>;

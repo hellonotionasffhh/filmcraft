@@ -262,7 +262,7 @@ fn to_transition(t: &film::Transition) -> Result<shared::Transition, serde_json:
         ext: None,
     })
 }
-fn to_track(t: &film::Track) -> Result<shared::Track, serde_json::Error> {
+fn to_track(t: &film::Track, xml_audio_mute: bool) -> Result<shared::Track, serde_json::Error> {
     Ok(shared::Track {
         id: shared::TrackId(t.id.0),
         kind: to_track_kind(t.kind),
@@ -270,18 +270,19 @@ fn to_track(t: &film::Track) -> Result<shared::Track, serde_json::Error> {
         items: t.items.iter().map(to_track_item).collect::<Result<_, _>>()?,
         transitions: t.transitions.iter().map(to_transition).collect::<Result<_, _>>()?,
         locked: t.locked,
-        enabled: t.enabled,
+        // In legacy xmeml, audio track enable is the portable mute switch.
+        enabled: t.enabled && !(xml_audio_mute && t.kind == film::TrackKind::Audio && t.muted),
         channels: to_channels(t.channels),
         ext: Some(
             serde_json::json!({"sync_lock":t.sync_lock,"muted":t.muted,"solo":t.solo,"volume_db":t.volume_db,"pan":t.pan,"effects":t.effects}).to_string(),
         ),
     })
 }
-fn to_sequence(s: &film::Sequence) -> Result<shared::Sequence, serde_json::Error> {
+fn to_sequence(s: &film::Sequence, xml_audio_mute: bool) -> Result<shared::Sequence, serde_json::Error> {
     Ok(shared::Sequence {
         settings: to_settings(&s.settings),
-        video_tracks: s.video_tracks.iter().map(to_track).collect::<Result<_, _>>()?,
-        audio_tracks: s.audio_tracks.iter().map(to_track).collect::<Result<_, _>>()?,
+        video_tracks: s.video_tracks.iter().map(|track| to_track(track, false)).collect::<Result<_, _>>()?,
+        audio_tracks: s.audio_tracks.iter().map(|track| to_track(track, xml_audio_mute)).collect::<Result<_, _>>()?,
         markers: s.markers.iter().map(to_marker).collect::<Result<_, _>>()?,
         start_timecode: s.start_timecode,
     })
@@ -506,7 +507,7 @@ fn from_bin(bin: &shared::Bin) -> film::Bin {
             .collect(),
     }
 }
-fn to_project(project: &film::Project, root: film::ItemId) -> Result<shared::Project, serde_json::Error> {
+fn to_project(project: &film::Project, root: film::ItemId, xml_audio_mute: bool) -> Result<shared::Project, serde_json::Error> {
     let mut out = shared::Project::new(&project.name);
     out.next_id = project.next_id;
     let mut pending = vec![root];
@@ -528,7 +529,7 @@ fn to_project(project: &film::Project, root: film::ItemId) -> Result<shared::Pro
                 (shared::ItemKind::Media(Box::new(to_media(m)?)), serde_json::json!({"filmcraft_info":m.info,"custom_label_color":item.custom_label_color}))
             }
             film::ItemKind::Sequence(seq) => (
-                shared::ItemKind::Sequence(Box::new(to_sequence(seq)?)),
+                shared::ItemKind::Sequence(Box::new(to_sequence(seq, xml_audio_mute)?)),
                 serde_json::json!({"filmcraft_settings":seq.settings,"custom_label_color":item.custom_label_color,"master_volume_db":seq.master_volume_db,"master_effects":seq.master_effects,"custom_colors":project.custom_colors,"custom_color_names":project.custom_color_names}),
             ),
             film::ItemKind::Subclip { parent, range, .. } => {
@@ -755,7 +756,7 @@ pub(crate) fn import_otio(text: &str, opts: &crate::ImportOptions, report: &mut 
     Ok(crate::Imported { project, sequences: imported.sequences.into_iter().map(|id| film::ItemId(id.0)).collect() })
 }
 pub(crate) fn export_otio(project: &film::Project, seq: film::ItemId, opts: &crate::ExportOptions, report: &mut crate::Report) -> crate::Result<String> {
-    let project = to_project(project, seq).map_err(|e| crate::Error::Other(e.to_string()))?;
+    let project = to_project(project, seq, false).map_err(|e| crate::Error::Other(e.to_string()))?;
     let catalog = FilmCatalog;
     let shared_opts = craft_timeline::ExportOptions {
         relative_to: opts.relative_to.as_deref(),
@@ -802,9 +803,10 @@ fn export_shared(
     fcpxml_version: craft_timeline::FcpxmlVersion,
     report: &mut crate::Report,
     export: SharedExport,
+    xml_audio_mute: bool,
 ) -> crate::Result<String> {
     crate::warn_marker_metadata_loss(project, seq, report);
-    let project = to_project(project, seq).map_err(|e| crate::Error::Other(e.to_string()))?;
+    let project = to_project(project, seq, xml_audio_mute).map_err(|e| crate::Error::Other(e.to_string()))?;
     let catalog = FilmCatalog;
     let shared_opts = craft_timeline::ExportOptions {
         relative_to: opts.relative_to.as_deref(),
@@ -1076,16 +1078,81 @@ pub(crate) fn export_fcpxml(project: &film::Project, seq: film::ItemId, opts: &c
         crate::FcpxmlVersion::V1_10 => craft_timeline::FcpxmlVersion::V1_10,
         crate::FcpxmlVersion::V1_11 => craft_timeline::FcpxmlVersion::V1_11,
     };
-    let mut text = export_shared(project, seq, opts, version, report, craft_timeline::fcpxml::export_with_report_limit)?;
+    let mut text = export_shared(project, seq, opts, version, report, craft_timeline::fcpxml::export_with_report_limit, false)?;
     write_fcpxml_adjust_conform(project, seq, &mut text);
     Ok(text)
 }
 
 pub(crate) fn import_fcp7(text: &str, opts: &crate::ImportOptions, report: &mut crate::Report) -> crate::Result<crate::Imported> {
-    import_shared(text, opts, report, craft_timeline::fcp7::import_with_report_limit)
+    let mut imported = import_shared(text, opts, report, craft_timeline::fcp7::import_with_report_limit)?;
+    for item in imported.project.items.values_mut() {
+        if let film::ItemKind::Sequence(seq) = &mut item.kind {
+            for track in &mut std::sync::Arc::make_mut(seq).audio_tracks {
+                // FilmCraft audio output is governed by Mute, not the video visibility toggle.
+                track.muted |= !track.enabled;
+                track.enabled = true;
+            }
+        }
+    }
+    Ok(imported)
 }
+/// The shared xmeml timeline no longer has access to these FilmCraft-only fields. Warn while
+/// inspecting the native model, including nested sequences, rather than implying they transferred.
+fn report_fcp7_compatibility(project: &film::Project, root: film::ItemId, report: &mut crate::Report) {
+    let mut pending = vec![root];
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut captions, mut mixer, mut masks_and_retiming, mut effects) = (false, false, false, false);
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(item) = project.item(id) else { continue };
+        let seq = match &item.kind {
+            film::ItemKind::Sequence(seq) => seq,
+            film::ItemKind::Subclip { parent, .. } => {
+                pending.push(*parent);
+                continue;
+            }
+            _ => continue,
+        };
+        captions |= seq.caption_tracks.iter().any(|track| !track.captions.is_empty());
+        mixer |= seq.master_volume_db != 0.0
+            || !seq.master_effects.is_empty()
+            || seq.master_mixer != Default::default()
+            || !seq.submix_tracks.is_empty();
+        for track in seq.all_tracks() {
+            mixer |= track.kind == film::TrackKind::Audio
+                && (track.volume_db != 0.0 || track.pan != 0.0 || track.solo || !track.effects.is_empty() || track.mixer != Default::default());
+            for clip in &track.items {
+                pending.push(clip.item);
+                masks_and_retiming |= clip.has_opacity_masks()
+                    || clip.effects.iter().any(|effect| effect.enabled && !effect.masks.is_empty())
+                    || !clip.time_interpolation.is_default()
+                    || clip.field_options.is_some();
+                effects |= clip.effects.iter().any(|effect| {
+                    effect.enabled && effect.layer.is_none() && !film::find_effect(&effect.effect).is_some_and(|def| def.intrinsic)
+                });
+            }
+        }
+    }
+
+    if captions {
+        report.warn("Captions are not in the Premiere XML. Export them separately with File > Export > Captions (SRT); caption styling may need to be recreated.");
+    }
+    if mixer {
+        report.warn("Track or master mixer settings, automation, and submixes are not in the Premiere XML. Export a reference mix to preserve the intended sound.");
+    }
+    if masks_and_retiming {
+        report.warn("Masks, field options, and advanced frame interpolation are not retained in Premiere XML. Review the imported edit against a reference video.");
+    }
+    if effects {
+        report.warn("Premiere may not reproduce FilmCraft clip effects carried as filter metadata. Check them after import or render reference clips.");
+    }
+}
+
 pub(crate) fn export_fcp7(project: &film::Project, seq: film::ItemId, opts: &crate::ExportOptions, report: &mut crate::Report) -> crate::Result<String> {
-    export_shared(project, seq, opts, Default::default(), report, craft_timeline::fcp7::export_with_report_limit)
+    report_fcp7_compatibility(project, seq, report);
+    export_shared(project, seq, opts, Default::default(), report, craft_timeline::fcp7::export_with_report_limit, true)
 }
 
 #[cfg(test)]
@@ -1235,6 +1302,107 @@ mod tests {
         let new_clip = &new.project.sequence(new.sequences[0]).unwrap().video_tracks[0].items[0];
         assert_eq!((new_clip.start, new_clip.duration, new_clip.source_in), (old_clip.start, old_clip.duration, old_clip.source_in));
     }
+    // Minimal legacy xmeml timeline with the Adobe-era NTSC rate, staggered edit points,
+    // explicit A/V links, and an escaped Windows media URI. No reliance on a FilmCraft-only
+    // extension: this fixture represents the portable subset Premiere can exchange.
+    const PREMIERE_HANDOFF: &str = r#"<xmeml version="4"><sequence id="seq-1">
+      <name>Interview cut</name><duration>150</duration>
+      <rate><timebase>30</timebase><ntsc>TRUE</ntsc></rate>
+      <media><video><format><samplecharacteristics><width>1080</width><height>1920</height></samplecharacteristics></format>
+        <track><clipitem id="v1"><name>Take &amp; B-roll</name><start>36</start><end>129</end><in>48</in><out>141</out>
+          <file id="f1"><name>Take &amp; B-roll.mp4</name><pathurl>file://localhost/C%3A/Cuts/Take%20%26%20B-roll.mp4</pathurl>
+            <rate><timebase>30</timebase><ntsc>TRUE</ntsc></rate><duration>300</duration>
+            <media><video><samplecharacteristics><width>1080</width><height>1920</height></samplecharacteristics></video>
+            <audio><samplecharacteristics><samplerate>48000</samplerate><depth>16</depth></samplecharacteristics><channelcount>2</channelcount></audio></media>
+          </file>
+          <link><linkclipref>v1</linkclipref><mediatype>video</mediatype><trackindex>1</trackindex><clipindex>1</clipindex></link>
+          <link><linkclipref>a1</linkclipref><mediatype>audio</mediatype><trackindex>1</trackindex><clipindex>1</clipindex></link>
+        </clipitem></track></video><audio>
+        <track><clipitem id="a1"><name>Take &amp; B-roll</name><start>30</start><end>129</end><in>42</in><out>141</out><file id="f1"/>
+          <link><linkclipref>v1</linkclipref><mediatype>video</mediatype><trackindex>1</trackindex><clipindex>1</clipindex></link>
+          <link><linkclipref>a1</linkclipref><mediatype>audio</mediatype><trackindex>1</trackindex><clipindex>1</clipindex></link>
+        </clipitem></track></audio></media>
+    </sequence></xmeml>"#;
+
+    #[test]
+    fn premiere_xml_handoff_keeps_linked_split_edits_and_windows_paths() {
+        let format = crate::Format::Fcp7Xml;
+        let read = |bytes: &[u8]| crate::import_with(bytes, format, &Default::default()).unwrap().0;
+        let before = read(PREMIERE_HANDOFF.as_bytes());
+        let (xml, report) = crate::export(&before.project, before.sequences[0], format, &Default::default()).unwrap();
+        assert!(!report.has_warnings(), "{report}");
+        let xml_text = std::str::from_utf8(&xml).unwrap();
+        assert!(xml_text.contains("<xmeml"), "{xml_text}");
+        assert!(xml_text.contains("<linkclipref>"), "{xml_text}");
+        assert!(xml_text.contains("<ntsc>TRUE</ntsc>"), "{xml_text}");
+        let after = read(&xml);
+        for project in [before, after] {
+            let sequence = project.project.sequence(project.sequences[0]).unwrap();
+            let rate = sequence.settings.frame_rate;
+            assert!((rate.as_f64() - 30_000.0 / 1_001.0).abs() < 1e-8, "{rate}");
+            assert_eq!((sequence.settings.width, sequence.settings.height), (1080, 1920));
+            let v = &sequence.video_tracks[0].items[0];
+            let a = &sequence.audio_tracks[0].items[0];
+            assert!(v.link.is_some() && v.link == a.link);
+            assert_eq!(v.item, a.item, "both tracks should point at the same source");
+            for (clip, start, end, source_in) in [(v, 36, 129, 48), (a, 30, 129, 42)] {
+                assert_eq!((clip.start, clip.end(), clip.source_in), (rate.tick_of(start), rate.tick_of(end), rate.tick_of(source_in)));
+                let media = project.project.item(clip.item).unwrap().as_media().unwrap();
+                assert!(matches!(&media.media, film::MediaRef::File { path } if path.replace('\\', "/") == "C:/Cuts/Take & B-roll.mp4"));
+            }
+        }
+    }
+
+    #[test]
+    fn premiere_xml_handoff_keeps_audio_track_mute_both_ways() {
+        let format = crate::Format::Fcp7Xml;
+        let read = |bytes: &[u8]| crate::import_with(bytes, format, &Default::default()).unwrap().0;
+        let incoming = PREMIERE_HANDOFF.replace("</clipitem></track></audio>", "</clipitem><enabled>FALSE</enabled></track></audio>");
+        let muted_from_premiere = read(incoming.as_bytes());
+        assert!(muted_from_premiere.project.sequence(muted_from_premiere.sequences[0]).unwrap().audio_tracks[0].muted);
+
+        let mut cut = read(PREMIERE_HANDOFF.as_bytes());
+        let seq = cut.sequences[0];
+        let audio = &mut cut.project.sequence_mut(seq).unwrap().audio_tracks[0];
+        assert!(!audio.muted && audio.enabled, "fixture starts unmuted");
+        audio.muted = true;
+        let (bytes, _) = crate::export(&cut.project, seq, format, &Default::default()).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let parser = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+        let doc = roxmltree::Document::parse_with_options(text, parser).unwrap();
+        let audio_track = doc.descendants().find(|n| n.has_tag_name("track") && n.parent().is_some_and(|p| p.has_tag_name("audio"))).unwrap();
+        assert!(audio_track.children().any(|n| n.has_tag_name("enabled") && n.text() == Some("FALSE")));
+        let roundtrip = read(&bytes);
+        assert!(roundtrip.project.sequence(roundtrip.sequences[0]).unwrap().audio_tracks[0].muted);
+        assert!(cut.project.sequence(seq).unwrap().audio_tracks[0].enabled, "export must not mutate the live project");
+    }
+
+    #[test]
+    fn premiere_xml_handoff_reports_caption_and_mixer_loss() {
+        let format = crate::Format::Fcp7Xml;
+        let mut imported = crate::import_with(PREMIERE_HANDOFF.as_bytes(), format, &Default::default()).unwrap().0;
+        let root = imported.sequences[0];
+        let q = imported.project.sequence_mut(root).unwrap();
+        let mut captions = film::CaptionTrack::new(film::TrackId(999), "Dialogue".into(), film::CaptionFormat::Subtitle);
+        captions.captions.push(film::Caption {
+            id: film::ClipId(1000),
+            start: q.settings.frame_rate.tick_of(36),
+            duration: q.settings.frame_rate.tick_of(40),
+            text: "Opening sentence".into(),
+            speaker: None,
+            cue_id: None,
+            style_overrides: None,
+            settings: String::new(),
+        });
+        q.caption_tracks.push(captions);
+        q.audio_tracks[0].volume_db = -3.0;
+        let (xml, report) = crate::export(&imported.project, root, format, &Default::default()).unwrap();
+        assert!(report.warnings().any(|w| w.message.contains("Captions") && w.message.contains("SRT")), "{report}");
+        assert!(report.warnings().any(|w| w.message.contains("mixer") && w.message.contains("reference mix")), "{report}");
+        let reimported = crate::import_with(&xml, format, &Default::default()).unwrap().0;
+        assert!(!reimported.project.sequence(reimported.sequences[0]).unwrap().video_tracks[0].items.is_empty());
+    }
+
     #[test]
     fn exported_metadata_keeps_legacy_settings_and_media_info() {
         let mut value = serde_json::json!({"metadata":{"filmcraft":{"settings":{"width":1},"filmcraft_settings":{"width":2,"preset":"legacy"},"info":{"name":"shared"},"filmcraft_info":{"name":"original","container":"mov"}}}});
