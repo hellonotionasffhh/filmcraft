@@ -255,3 +255,5 @@ jobs:
           path: dist/release/*-windows-x64-portable.zip
           archive: false
           if-no-files-found: error
+
+# Release verification: unchanged-title playback, scrubbing, and Smart Take grouping.
